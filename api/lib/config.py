@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     PRIVY_APP_SECRET: str | None = Field(default=None)
     PRIVY_JWT_VERIFICATION_KEY: str | None = Field(default=None)
 
+    # Invite gate (soft app-access barrier)
+    INVITE_CODE: str = Field(default="0xoutsiders")
+    INVITE_SIGNING_KEY: str | None = Field(default=None)
+    INVITE_TOKEN_TTL_SEC: int = Field(default=7 * 86400)
+
     # Market data freshness
     MARKET_DATA_STALE_SEC: int = Field(default=60)
     QUOTE_TTL_SEC: int = Field(default=5)

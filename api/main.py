@@ -36,6 +36,7 @@ from api.routes import (  # noqa: E402
     auth,
     collateral,
     funding,
+    invite,
     market,
     options,
     positions,
@@ -475,6 +476,7 @@ def create_app() -> FastAPI:
 
     # Routes (all under /api prefix)
     app.include_router(auth.router, prefix="/api")
+    app.include_router(invite.router, prefix="/api")
     app.include_router(market.router, prefix="/api")
     app.include_router(options.router, prefix="/api")
     app.include_router(positions.router, prefix="/api")
