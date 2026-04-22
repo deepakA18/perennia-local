@@ -1,0 +1,74 @@
+services:
+  # ── Service 1: Frontend (Vite + React) ──
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      VITE_API_URL: ${VITE_API_URL:-http://backend:8080}
+      VITE_PRIVY_APP_ID: ${PRIVY_APP_ID:-}
+
+  # ── Service 2: Python Backend (FastAPI — THE BRAIN) ──
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-perennia}:${POSTGRES_PASSWORD:-perennia}@postgres:5432/${POSTGRES_DB:-perennia}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      PACIFICA_API_URL: ${PACIFICA_API_URL:-https://test-api.pacifica.fi/api/v1}
+      PACIFICA_WS_URL: ${PACIFICA_WS_URL:-wss://test-ws.pacifica.fi/ws}
+      PACIFICA_PRIVATE_KEY: ${PACIFICA_PRIVATE_KEY:-}
+      BUILDER_CODE: ${BUILDER_CODE:-EVRLST}
+      SOLANA_RPC_URL: ${SOLANA_RPC_URL:-https://api.devnet.solana.com}
+      PRIVY_APP_ID: ${PRIVY_APP_ID:-}
+      PRIVY_APP_SECRET: ${PRIVY_APP_SECRET:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+  # ── Service 3: Redis ──
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── Service 4: PostgreSQL ──
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-perennia}
+      POSTGRES_USER: ${POSTGRES_USER:-perennia}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-perennia}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  pgdata:

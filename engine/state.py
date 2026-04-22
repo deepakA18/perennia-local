@@ -1,0 +1,837 @@
+"""
+Engine state management — SQLAlchemy-backed persistent state.
+
+Port of backend/src/engine/state.ts. Uses async SQLAlchemy sessions
+against the same PostgreSQL database as the TS backend.
+
+Mark TWAP samples and perp positions still use Redis for speed.
+"""
+
+from __future__ import annotations
+
+import time
+from datetime import datetime, timedelta
+from enum import Enum
+from typing import Any
+
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from db.models import (
+    AccountEvent,
+    AccountState,
+    FundingEvent,
+    HedgeOrder,
+    InsuranceDraw,
+    InsuranceFund,
+    OptionPosition,
+    OptionsOrder,
+    OrderFill,
+    SocializedLossEvent,
+)
+from db.session import get_session_factory
+
+# ── Enums (kept for backward compatibility with engine modules) ──
+
+class PositionStatus(str, Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+    LIQUIDATED = "liquidated"
+
+
+class AccountMarginState(str, Enum):
+    NORMAL = "normal"
+    CLOSE_ONLY = "close_only"
+    PARTIAL_LIQUIDATION = "partial_liquidation"
+    FULL_LIQUIDATION_PENDING = "full_liquidation_pending"
+    LIQUIDATED = "liquidated"
+
+
+class OptionsOrderStatus(str, Enum):
+    CREATED = "created"
+    OPEN = "open"
+    PARTIALLY_FILLED = "partially_filled"
+    FILLED = "filled"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+    REJECTED = "rejected"
+
+
+# ── Optimistic locking ──
+
+class StaleStateError(Exception):
+    def __init__(self, entity: str, id: str) -> None:
+        super().__init__(f"Stale {entity} {id}: concurrent modification detected")
+        self.entity = entity
+        self.id = id
+
+
+async def with_optimistic_retry(fn, max_retries: int = 3):
+    """Retry fn() up to max_retries times on StaleStateError."""
+    for attempt in range(max_retries + 1):
+        try:
+            return await fn()
+        except StaleStateError:
+            if attempt >= max_retries:
+                raise
+            continue
+    raise RuntimeError("with_optimistic_retry: unreachable")
+
+
+async def _get_session() -> AsyncSession:
+    """Get a new async session from the factory."""
+    factory = get_session_factory()
+    return factory()
+
+
+# ── Position queries ──
+
+async def get_position(id: str) -> OptionPosition | None:
+    async with await _get_session() as session:
+        return await session.get(OptionPosition, id)
+
+
+async def get_open_positions(
+    user: str | None = None, asset: str | None = None,
+) -> list[OptionPosition]:
+    async with await _get_session() as session:
+        stmt = select(OptionPosition).where(OptionPosition.status == PositionStatus.OPEN)
+        if user:
+            stmt = stmt.where(OptionPosition.user == user)
+        if asset:
+            stmt = stmt.where(OptionPosition.asset == asset)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+
+async def create_position(data: dict[str, Any]) -> OptionPosition:
+    await ensure_account(data["user"])
+    async with await _get_session() as session:
+        pos = OptionPosition(**data)
+        session.add(pos)
+        await session.commit()
+        await session.refresh(pos)
+        return pos
+
+
+async def create_position_atomic(data: dict[str, Any], account_version: int) -> OptionPosition:
+    """Create position with account version check (Bug #15 fix)."""
+    async with await _get_session() as session:
+        async with session.begin():
+            # Version-check account
+            result = await session.execute(
+                update(AccountState)
+                .where(AccountState.user == data["user"], AccountState.version == account_version)
+                .values(version=AccountState.version + 1)
+            )
+            if result.rowcount == 0:
+                raise StaleStateError("AccountState", data["user"])
+
+            pos = OptionPosition(**data)
+            session.add(pos)
+        await session.refresh(pos)
+        return pos
+
+
+async def update_position(id: str, data: dict[str, Any]) -> OptionPosition:
+    async with await _get_session() as session:
+        pos = await session.get(OptionPosition, id)
+        if not pos:
+            raise ValueError(f"Position {id} not found")
+        for key, value in data.items():
+            setattr(pos, key, value)
+        await session.commit()
+        await session.refresh(pos)
+        return pos
+
+
+async def update_position_with_version(
+    id: str, expected_version: int, data: dict[str, Any],
+) -> None:
+    """Version-checked position update. Throws StaleStateError on mismatch."""
+    async with await _get_session() as session:
+        result = await session.execute(
+            update(OptionPosition)
+            .where(
+                OptionPosition.id == id,
+                OptionPosition.version == expected_version,
+                OptionPosition.status == PositionStatus.OPEN,
+            )
+            .values(**data, version=OptionPosition.version + 1)
+        )
+        await session.commit()
+        if result.rowcount == 0:
+            raise StaleStateError("OptionPosition", id)
+
+
+async def close_position(id: str, realized_pnl: float, liquidated: bool = False) -> OptionPosition:
+    async with await _get_session() as session:
+        pos = await session.get(OptionPosition, id)
+        if not pos:
+            raise ValueError(f"Position {id} not found")
+        pos.status = PositionStatus.LIQUIDATED if liquidated else PositionStatus.CLOSED
+        pos.closed_at = datetime.utcnow()
+        pos.realized_pnl = realized_pnl
+        await session.commit()
+        await session.refresh(pos)
+        return pos
+
+
+# ── Atomic close operations ──
+
+async def close_position_atomic_full(
+    position_id: str,
+    expected_version: int,
+    user: str,
+    account_version: int,
+    realized_pnl: float,
+    total_realized_pnl: float,
+    liquidated: bool,
+) -> None:
+    """Atomically close position and credit cash in a single transaction."""
+    async with await _get_session() as session:
+        async with session.begin():
+            # Version-checked position close
+            result = await session.execute(
+                update(OptionPosition)
+                .where(
+                    OptionPosition.id == position_id,
+                    OptionPosition.version == expected_version,
+                    OptionPosition.status == PositionStatus.OPEN,
+                )
+                .values(
+                    status=PositionStatus.LIQUIDATED if liquidated else PositionStatus.CLOSED,
+                    closed_at=datetime.utcnow(),
+                    realized_pnl=total_realized_pnl,
+                    version=OptionPosition.version + 1,
+                )
+            )
+            if result.rowcount == 0:
+                raise StaleStateError("OptionPosition", position_id)
+
+            # Version-checked cash credit
+            acc_result = await session.execute(
+                update(AccountState)
+                .where(AccountState.user == user, AccountState.version == account_version)
+                .values(
+                    cash_balance=AccountState.cash_balance + realized_pnl,
+                    version=AccountState.version + 1,
+                )
+            )
+            if acc_result.rowcount == 0:
+                raise StaleStateError("AccountState", user)
+
+
+async def partial_close_position_atomic(
+    position_id: str,
+    expected_version: int,
+    user: str,
+    account_version: int,
+    realized_pnl: float,
+    position_update: dict[str, Any],
+) -> None:
+    """Atomically update position and credit cash for partial close."""
+    async with await _get_session() as session:
+        async with session.begin():
+            result = await session.execute(
+                update(OptionPosition)
+                .where(
+                    OptionPosition.id == position_id,
+                    OptionPosition.version == expected_version,
+                    OptionPosition.status == PositionStatus.OPEN,
+                )
+                .values(**position_update, version=OptionPosition.version + 1)
+            )
+            if result.rowcount == 0:
+                raise StaleStateError("OptionPosition", position_id)
+
+            acc_result = await session.execute(
+                update(AccountState)
+                .where(AccountState.user == user, AccountState.version == account_version)
+                .values(
+                    cash_balance=AccountState.cash_balance + realized_pnl,
+                    version=AccountState.version + 1,
+                )
+            )
+            if acc_result.rowcount == 0:
+                raise StaleStateError("AccountState", user)
+
+
+# ── Order queries ──
+
+async def create_order(data: dict[str, Any]) -> OptionsOrder:
+    await ensure_account(data["user"])
+    async with await _get_session() as session:
+        order = OptionsOrder(**data)
+        session.add(order)
+        await session.commit()
+        await session.refresh(order)
+        return order
+
+
+async def get_order(id: str) -> OptionsOrder | None:
+    async with await _get_session() as session:
+        return await session.get(OptionsOrder, id)
+
+
+async def get_orders(
+    user: str | None = None,
+    status: str | list[str] | None = None,
+    asset: str | None = None,
+    limit: int | None = None,
+) -> list[OptionsOrder]:
+    async with await _get_session() as session:
+        stmt = select(OptionsOrder)
+        if user:
+            stmt = stmt.where(OptionsOrder.user == user)
+        if isinstance(status, list):
+            stmt = stmt.where(OptionsOrder.status.in_(status))
+        elif status:
+            stmt = stmt.where(OptionsOrder.status == status)
+        if asset:
+            stmt = stmt.where(OptionsOrder.asset == asset)
+        stmt = stmt.order_by(OptionsOrder.created_at.desc())
+        if limit:
+            stmt = stmt.limit(limit)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+
+async def get_open_orders(
+    user: str | None = None, asset: str | None = None,
+) -> list[OptionsOrder]:
+    return await get_orders(
+        user=user, asset=asset,
+        status=[OptionsOrderStatus.CREATED, OptionsOrderStatus.OPEN, OptionsOrderStatus.PARTIALLY_FILLED],
+    )
+
+
+async def update_order(id: str, data: dict[str, Any]) -> OptionsOrder:
+    async with await _get_session() as session:
+        order = await session.get(OptionsOrder, id)
+        if not order:
+            raise ValueError(f"Order {id} not found")
+        for key, value in data.items():
+            setattr(order, key, value)
+        await session.commit()
+        await session.refresh(order)
+        return order
+
+
+async def cancel_order(id: str, reason: str | None = None) -> OptionsOrder:
+    return await update_order(id, {
+        "status": OptionsOrderStatus.CANCELLED,
+        "margin_reserved": 0,
+        "last_error": reason,
+    })
+
+
+async def add_order_fill(data: dict[str, Any]) -> OrderFill:
+    async with await _get_session() as session:
+        fill = OrderFill(**data)
+        session.add(fill)
+        await session.commit()
+        await session.refresh(fill)
+        return fill
+
+
+async def get_expired_orders(now: datetime | None = None) -> list[OptionsOrder]:
+    now = now or datetime.utcnow()
+    async with await _get_session() as session:
+        stmt = (
+            select(OptionsOrder)
+            .where(
+                OptionsOrder.status.in_([
+                    OptionsOrderStatus.CREATED,
+                    OptionsOrderStatus.OPEN,
+                    OptionsOrderStatus.PARTIALLY_FILLED,
+                ]),
+                OptionsOrder.expires_at <= now,
+            )
+            .order_by(OptionsOrder.created_at.asc())
+        )
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+
+async def total_order_margin_reserved(user: str | None = None) -> float:
+    async with await _get_session() as session:
+        stmt = select(func.coalesce(func.sum(OptionsOrder.margin_reserved), 0)).where(
+            OptionsOrder.status.in_([
+                OptionsOrderStatus.CREATED,
+                OptionsOrderStatus.OPEN,
+                OptionsOrderStatus.PARTIALLY_FILLED,
+            ])
+        )
+        if user:
+            stmt = stmt.where(OptionsOrder.user == user)
+        result = await session.execute(stmt)
+        return float(result.scalar() or 0)
+
+
+# ── Account state ──
+
+async def ensure_account(user: str) -> AccountState:
+    async with await _get_session() as session:
+        stmt = select(AccountState).where(AccountState.user == user)
+        result = await session.execute(stmt)
+        existing = result.scalar_one_or_none()
+        if existing:
+            return existing
+        try:
+            account = AccountState(user=user, cash_balance=0)
+            session.add(account)
+            await session.commit()
+            await session.refresh(account)
+            return account
+        except IntegrityError:
+            await session.rollback()
+            result = await session.execute(stmt)
+            found = result.scalar_one_or_none()
+            if found:
+                return found
+            raise
+
+
+async def get_account(user: str) -> AccountState | None:
+    await ensure_account(user)
+    async with await _get_session() as session:
+        result = await session.execute(
+            select(AccountState).where(AccountState.user == user)
+        )
+        return result.scalar_one_or_none()
+
+
+async def get_account_if_exists(user: str) -> AccountState | None:
+    async with await _get_session() as session:
+        result = await session.execute(
+            select(AccountState).where(AccountState.user == user)
+        )
+        return result.scalar_one_or_none()
+
+
+async def update_account_state(user: str, data: dict[str, Any]) -> AccountState:
+    async with await _get_session() as session:
+        result = await session.execute(
+            select(AccountState).where(AccountState.user == user)
+        )
+        account = result.scalar_one()
+        for key, value in data.items():
+            setattr(account, key, value)
+        await session.commit()
+        await session.refresh(account)
+        return account
+
+
+async def account_equity(user: str) -> float:
+    account = await get_account(user)
+    if not account:
+        return 0.0
+    positions = await get_open_positions(user=user)
+    open_pnl = 0.0
+    for pos in positions:
+        sign = 1.0 if pos.is_long else -1.0
+        unrealized = sign * (pos.current_mark - pos.entry_mark) * pos.size
+        net_pnl = unrealized - pos.accumulated_funding
+        open_pnl += net_pnl
+    return account.cash_balance + open_pnl
+
+
+async def apply_realized_pnl(user: str, amount: float) -> float:
+    async with await _get_session() as session:
+        result = await session.execute(
+            update(AccountState)
+            .where(AccountState.user == user)
+            .values(cash_balance=AccountState.cash_balance + amount)
+            .returning(AccountState.cash_balance)
+        )
+        await session.commit()
+        return float(result.scalar_one())
+
+
+async def deposit(user: str, amount: float) -> None:
+    if amount <= 0:
+        raise ValueError("Deposit amount must be positive")
+    await ensure_account(user)
+    await apply_realized_pnl(user, amount)
+    await record_account_event(user, "deposit", f"Deposited ${amount:.6f}", amount)
+
+
+async def withdraw(user: str, amount: float) -> None:
+    if amount <= 0:
+        raise ValueError("Withdrawal amount must be positive")
+    withdrawable = await get_withdrawable(user)
+    if amount > withdrawable + 1e-8:
+        raise ValueError(
+            f"Insufficient withdrawable balance: requested ${amount:.6f}, "
+            f"available ${withdrawable:.6f}"
+        )
+    await apply_realized_pnl(user, -amount)
+    await record_account_event(user, "withdrawal", f"Withdrew ${amount:.6f}", amount)
+
+
+async def get_withdrawable(user: str) -> float:
+    equity = await account_equity(user)
+    margin_locked, order_margin = await total_margin_locked(user=user), await total_order_margin_reserved(user)
+    return max(0.0, equity - margin_locked - order_margin)
+
+
+# ── Account events ──
+
+async def record_account_event(
+    user: str,
+    event_type: str,
+    message: str,
+    amount: float | None = None,
+    details: dict[str, Any] | None = None,
+) -> AccountEvent:
+    await ensure_account(user)
+    async with await _get_session() as session:
+        event = AccountEvent(
+            user=user,
+            event_type=event_type,
+            message=message,
+            amount=amount,
+            details=details or {},
+        )
+        session.add(event)
+        await session.execute(
+            update(AccountState)
+            .where(AccountState.user == user)
+            .values(last_event_at=datetime.utcnow())
+        )
+        await session.commit()
+        await session.refresh(event)
+        return event
+
+
+async def get_account_events(user: str, limit: int | None = None) -> list[AccountEvent]:
+    async with await _get_session() as session:
+        stmt = (
+            select(AccountEvent)
+            .where(AccountEvent.user == user)
+            .order_by(AccountEvent.created_at.desc())
+        )
+        if limit:
+            stmt = stmt.limit(limit)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+
+# ── Insurance fund ──
+
+async def get_insurance_fund_balance() -> float:
+    async with await _get_session() as session:
+        fund = await session.get(InsuranceFund, "singleton")
+        if not fund:
+            raise RuntimeError("Insurance fund singleton not found — run seed or migration")
+        return fund.balance
+
+
+async def draw_from_insurance_fund(
+    user: str, amount: float, reason: str = "liquidation_deficit",
+) -> float:
+    balance = await get_insurance_fund_balance()
+    draw_amount = max(0.0, min(amount, balance))
+    if draw_amount <= 0:
+        return 0.0
+
+    async with await _get_session() as session:
+        async with session.begin():
+            await session.execute(
+                update(InsuranceFund)
+                .where(InsuranceFund.id == "singleton")
+                .values(balance=InsuranceFund.balance - draw_amount)
+            )
+            session.add(InsuranceDraw(user=user, amount=draw_amount, reason=reason))
+
+    await record_account_event(
+        user, "insurance_draw",
+        f"Insurance fund absorbed ${draw_amount:.4f}",
+        draw_amount, {"reason": reason},
+    )
+    return draw_amount
+
+
+async def record_socialized_loss(
+    user: str, amount: float, reason: str = "insurance_exhausted",
+) -> float:
+    loss_amount = max(0.0, amount)
+    if loss_amount <= 0:
+        return 0.0
+
+    async with await _get_session() as session:
+        session.add(SocializedLossEvent(user=user, amount=loss_amount, reason=reason))
+        await session.commit()
+
+    await record_account_event(
+        user, "socialized_loss",
+        f"Socialized loss recorded: ${loss_amount:.4f}",
+        loss_amount, {"reason": reason},
+    )
+    return loss_amount
+
+
+async def handle_liquidation_deficit_atomic(
+    user: str, deficit: float,
+) -> dict[str, float]:
+    """Atomically draw from insurance, socialize remainder, credit cash."""
+    async with await _get_session() as session:
+        async with session.begin():
+            fund = await session.get(InsuranceFund, "singleton")
+            if not fund:
+                raise RuntimeError("Insurance fund singleton not found — run seed or migration")
+            balance = fund.balance
+
+            draw_amount = max(0.0, min(deficit, balance))
+
+            if draw_amount > 0:
+                fund.balance -= draw_amount
+                session.add(InsuranceDraw(user=user, amount=draw_amount, reason="liquidation_deficit"))
+
+            socialized = max(0.0, deficit - draw_amount)
+            if socialized > 0:
+                session.add(SocializedLossEvent(user=user, amount=socialized, reason="insurance_exhausted"))
+
+            await session.execute(
+                update(AccountState)
+                .where(AccountState.user == user)
+                .values(cash_balance=AccountState.cash_balance + deficit)
+            )
+
+            if draw_amount > 0:
+                session.add(AccountEvent(
+                    user=user, event_type="insurance_draw",
+                    message=f"Insurance fund absorbed ${draw_amount:.4f}",
+                    amount=draw_amount, details={"reason": "liquidation_deficit"},
+                ))
+            if socialized > 0:
+                session.add(AccountEvent(
+                    user=user, event_type="socialized_loss",
+                    message=f"Socialized loss recorded: ${socialized:.4f}",
+                    amount=socialized, details={"reason": "insurance_exhausted"},
+                ))
+
+    return {"covered": draw_amount, "socialized": socialized}
+
+
+# ── Funding events ──
+
+async def add_funding_event(data: dict[str, Any]) -> FundingEvent:
+    async with await _get_session() as session:
+        event = FundingEvent(**data)
+        session.add(event)
+        await session.commit()
+        await session.refresh(event)
+        return event
+
+
+async def get_funding_history(position_id: str | None = None) -> list[FundingEvent]:
+    async with await _get_session() as session:
+        stmt = select(FundingEvent).order_by(FundingEvent.settled_at.desc())
+        if position_id:
+            stmt = stmt.where(FundingEvent.position_id == position_id)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+
+# ── Hedge orders ──
+
+async def add_hedge_order(data: dict[str, Any]) -> HedgeOrder:
+    async with await _get_session() as session:
+        order = HedgeOrder(**data)
+        session.add(order)
+        await session.commit()
+        await session.refresh(order)
+        return order
+
+
+# ── Aggregate queries ──
+
+async def net_delta(asset: str) -> float:
+    positions = await get_open_positions(asset=asset)
+    return sum(
+        (1.0 if pos.is_long else -1.0) * pos.delta * pos.size
+        for pos in positions
+    )
+
+
+async def net_gamma(asset: str) -> float:
+    positions = await get_open_positions(asset=asset)
+    return sum(
+        (1.0 if pos.is_long else -1.0) * pos.gamma * pos.size
+        for pos in positions
+    )
+
+
+async def net_vega(asset: str) -> float:
+    positions = await get_open_positions(asset=asset)
+    return sum(
+        (1.0 if pos.is_long else -1.0) * pos.vega * pos.size
+        for pos in positions
+    )
+
+
+async def total_margin_locked(user: str | None = None) -> float:
+    positions = await get_open_positions(user=user)
+    return sum(pos.margin_locked for pos in positions)
+
+
+async def position_count(user: str | None = None) -> int:
+    async with await _get_session() as session:
+        stmt = select(func.count()).select_from(OptionPosition).where(
+            OptionPosition.status == PositionStatus.OPEN,
+        )
+        if user:
+            stmt = stmt.where(OptionPosition.user == user)
+        result = await session.execute(stmt)
+        return result.scalar() or 0
+
+
+async def users_with_open_positions() -> list[str]:
+    async with await _get_session() as session:
+        stmt = (
+            select(OptionPosition.user)
+            .where(OptionPosition.status == PositionStatus.OPEN)
+            .distinct()
+        )
+        result = await session.execute(stmt)
+        return sorted(result.scalars().all())
+
+
+async def get_open_position_assets() -> list[str]:
+    async with await _get_session() as session:
+        stmt = (
+            select(OptionPosition.asset)
+            .where(OptionPosition.status == PositionStatus.OPEN)
+            .distinct()
+        )
+        result = await session.execute(stmt)
+        return sorted(result.scalars().all())
+
+
+async def get_oi_by_strike(asset: str) -> dict[str, float]:
+    async with await _get_session() as session:
+        stmt = (
+            select(
+                OptionPosition.strike,
+                OptionPosition.option_type,
+                func.sum(OptionPosition.size),
+            )
+            .where(OptionPosition.status == PositionStatus.OPEN, OptionPosition.asset == asset)
+            .group_by(OptionPosition.strike, OptionPosition.option_type)
+        )
+        result = await session.execute(stmt)
+        return {
+            f"{row[0]}:{row[1]}": float(row[2] or 0)
+            for row in result.all()
+        }
+
+
+async def get_volume_24h_by_strike(asset: str) -> dict[str, float]:
+    since_dt = datetime.utcnow() - timedelta(hours=24)
+    volumes: dict[str, float] = {}
+
+    async with await _get_session() as session:
+        # Opens in last 24h
+        stmt = (
+            select(
+                OptionPosition.strike,
+                OptionPosition.option_type,
+                func.sum(OptionPosition.size),
+            )
+            .where(OptionPosition.asset == asset, OptionPosition.opened_at >= since_dt)
+            .group_by(OptionPosition.strike, OptionPosition.option_type)
+        )
+        for row in (await session.execute(stmt)).all():
+            key = f"{row[0]}:{row[1]}"
+            volumes[key] = volumes.get(key, 0) + float(row[2] or 0)
+
+        # Closes in last 24h
+        stmt = (
+            select(
+                OptionPosition.strike,
+                OptionPosition.option_type,
+                func.sum(OptionPosition.size),
+            )
+            .where(
+                OptionPosition.asset == asset,
+                OptionPosition.status.in_([PositionStatus.CLOSED, PositionStatus.LIQUIDATED]),
+                OptionPosition.closed_at >= since_dt,
+            )
+            .group_by(OptionPosition.strike, OptionPosition.option_type)
+        )
+        for row in (await session.execute(stmt)).all():
+            key = f"{row[0]}:{row[1]}"
+            volumes[key] = volumes.get(key, 0) + float(row[2] or 0)
+
+    return volumes
+
+
+async def get_closed_positions(
+    user: str | None = None, asset: str | None = None, limit: int = 50,
+) -> list[OptionPosition]:
+    async with await _get_session() as session:
+        stmt = (
+            select(OptionPosition)
+            .where(OptionPosition.status.in_([PositionStatus.CLOSED, PositionStatus.LIQUIDATED]))
+            .order_by(OptionPosition.closed_at.desc())
+            .limit(limit)
+        )
+        if user:
+            stmt = stmt.where(OptionPosition.user == user)
+        if asset:
+            stmt = stmt.where(OptionPosition.asset == asset)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+
+# ── Mark TWAP (Redis-backed — reuse existing redis module) ──
+# These delegate to the TS backend's Redis or a local Redis instance.
+# For now, keep in-memory implementation for development.
+
+_mark_twap_samples: dict[str, list[tuple[float, float]]] = {}
+_perp_positions: dict[str, float] = {}
+
+
+def record_mark_sample(key: str, timestamp: float, mark: float) -> None:
+    if key not in _mark_twap_samples:
+        _mark_twap_samples[key] = []
+    _mark_twap_samples[key].append((timestamp, mark))
+
+
+def get_mark_samples(
+    key: str, window_seconds: float | None = None, now: float | None = None,
+) -> list[tuple[float, float]]:
+    samples = _mark_twap_samples.get(key, [])
+    if window_seconds is None:
+        return list(samples)
+    ref_now = now or time.time()
+    cutoff = ref_now - window_seconds
+    return [(ts, mark) for ts, mark in samples if ts >= cutoff]
+
+
+def get_mark_twap(
+    key: str, window_seconds: float = 3600.0, min_samples: int = 3,
+) -> float | None:
+    """Compute arithmetic TWAP. Returns None if < min_samples — no stale fallback."""
+    relevant = get_mark_samples(key, window_seconds=window_seconds)
+    if len(relevant) < min_samples:
+        return None
+    return sum(mark for _, mark in relevant) / len(relevant)
+
+
+def clear_mark_samples(key: str, before: float) -> None:
+    if key in _mark_twap_samples:
+        _mark_twap_samples[key] = [
+            (ts, mark) for ts, mark in _mark_twap_samples[key] if ts >= before
+        ]
+
+
+def update_perp_position(symbol: str, signed_size: float) -> None:
+    _perp_positions[symbol] = signed_size
+
+
+def get_perp_position(symbol: str) -> float:
+    return _perp_positions.get(symbol, 0.0)

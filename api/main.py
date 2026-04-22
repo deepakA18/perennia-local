@@ -1,0 +1,508 @@
+"""
+FastAPI application — main entry point.
+
+Port of backend/src/index.ts.
+Lifespan: startup -> init DB, connect Pacifica WS, start loops
+          shutdown -> close connections, dispose engine
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import os
+import random
+import time
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from fastapi import FastAPI, Request, WebSocket  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+
+import engine.state as state  # noqa: E402
+from api import ws as ws_module  # noqa: E402
+from api.auth import AuthError  # noqa: E402
+from api.deps import Components, _bootstrap_public_spots, get_components  # noqa: E402
+from api.lib.config import get_settings  # noqa: E402
+from api.lib.errors import report_error  # noqa: E402
+from api.lib.rate_limit import FixedWindowRateLimiter  # noqa: E402
+from api.routes import (  # noqa: E402
+    auth,
+    collateral,
+    funding,
+    market,
+    options,
+    positions,
+    rpc,
+    strategies,
+)
+from db.session import close_engine, init_engine  # noqa: E402
+from exchange.constants import DATA_REST_URL  # noqa: E402
+
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+
+SHUTDOWN_TIMEOUT_S = 10
+
+
+def _safe_float(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if out > 0 else None
+
+
+def _pick_price(payload: Any) -> float | None:
+    if isinstance(payload, (int, float, str)):
+        return _safe_float(payload)
+    if isinstance(payload, dict):
+        for key in (
+            "price",
+            "last",
+            "last_price",
+            "mark_price",
+            "mid_price",
+            "oracle_price",
+            "mark",
+            "mid",
+            "oracle",
+        ):
+            price = _safe_float(payload.get(key))
+            if price is not None:
+                return price
+    if isinstance(payload, list) and payload:
+        return _pick_price(payload[0])
+    return None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Startup / shutdown lifecycle."""
+    settings = get_settings()
+    logger.info("Starting Perennia Python backend...")
+
+    # Initialize database engine
+    init_engine(settings.DATABASE_URL)
+
+    if settings.DB_AUTO_CREATE:
+        # Local/dev convenience mode. Production should run Alembic migrations.
+        from sqlalchemy.ext.asyncio import create_async_engine as _cae
+
+        from db.models import Base
+        _url = settings.DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
+        _connect_args: dict[str, Any] = {}
+        if "sslmode=require" in _url:
+            _url = _url.replace("?sslmode=require", "").replace("&sslmode=require", "")
+            import ssl as _ssl
+
+            _ssl_ctx = _ssl.create_default_context()
+            _ssl_ctx.check_hostname = False
+            _ssl_ctx.verify_mode = _ssl.CERT_NONE
+            _connect_args["ssl"] = _ssl_ctx
+
+        _eng = _cae(_url, connect_args=_connect_args)
+        async with _eng.begin() as _conn:
+            await _conn.run_sync(Base.metadata.create_all)
+        await _eng.dispose()
+        logger.info("Database engine initialized, tables verified (DB_AUTO_CREATE=true)")
+    else:
+        logger.info("Database engine initialized (DB_AUTO_CREATE=false, expecting Alembic migrations)")
+
+    comp = get_components()
+    app.state.components = comp
+
+    # One-time startup: approve builder code + register fee recipient for the
+    # PROTOCOL's own Pacifica account (all hedge orders use PACIFICA_PRIVATE_KEY).
+    if comp.exchange_client:
+        _builder_code = settings.BUILDER_CODE
+        _fee_rate     = settings.BUILDER_FEE_RATE
+        _fee_address  = settings.BUILDER_FEE_ADDRESS
+        try:
+            await comp.exchange_client.approve_builder_code(
+                builder_code=_builder_code,
+                max_fee_rate=_fee_rate,
+            )
+            logger.info("Builder code '%s' approved for protocol account (fee_rate=%s)", _builder_code, _fee_rate)
+        except Exception as _e:
+            logger.warning("Builder code approval failed (non-fatal): %s", _e)
+        if _fee_address:
+            try:
+                await comp.exchange_client.set_builder_fee_recipient(
+                    builder_code=_builder_code,
+                    fee_recipient=_fee_address,
+                )
+                logger.info("Builder fee recipient set: %s", _fee_address[:8])
+            except Exception as _e:
+                logger.warning("Builder fee recipient registration failed (non-fatal): %s", _e)
+
+    tasks: list[asyncio.Task[Any]] = []
+    last_exchange_update: dict[str, float] = {}
+
+    if comp.enable_background_tasks and comp.ws_feed:
+        async def _on_market(channel: str, data: Any) -> None:
+            now = time.time()
+
+            # trades.<SYMBOL>
+            if channel.startswith("trades."):
+                symbol = channel.split(".", 1)[1].upper()
+                price = _pick_price(data)
+                if price is not None:
+                    comp.update_spot(symbol, price)
+                    last_exchange_update[symbol] = now
+                return
+
+            # prices (snapshot/update for multiple symbols)
+            if channel == "prices":
+                entries: list[dict[str, Any]] = []
+                if isinstance(data, list):
+                    entries = [x for x in data if isinstance(x, dict)]
+                elif isinstance(data, dict):
+                    # supports wrapped and direct payloads
+                    wrapped = data.get("data")
+                    if isinstance(wrapped, list):
+                        entries = [x for x in wrapped if isinstance(x, dict)]
+                    elif isinstance(wrapped, dict):
+                        entries = [
+                            {"symbol": k, **v} if isinstance(v, dict) else {"symbol": k, "price": v}
+                            for k, v in wrapped.items()
+                        ]
+                    elif "symbol" in data:
+                        entries = [data]
+
+                for item in entries:
+                    symbol = str(item.get("symbol") or item.get("asset") or "").upper()
+                    if not symbol:
+                        continue
+                    # normalize pairs like SOL-USDC -> SOL
+                    base_symbol = symbol.split("-")[0].split("/")[0]
+                    price = _pick_price(item)
+                    if price is None:
+                        continue
+                    comp.update_spot(base_symbol, price)
+                    last_exchange_update[base_symbol] = now
+
+        comp.ws_feed.on("trades", _on_market)
+        comp.ws_feed.on("prices", _on_market)
+        tasks.append(asyncio.create_task(comp.ws_feed.connect()))
+
+    if comp.enable_background_tasks:
+        tasks.append(asyncio.create_task(_rest_price_poll_loop(comp, last_exchange_update)))
+        tasks.append(asyncio.create_task(_price_sim_loop(comp, last_exchange_update)))
+        tasks.append(asyncio.create_task(_funding_loop(comp)))
+        tasks.append(asyncio.create_task(_hedge_loop(comp)))
+        tasks.append(asyncio.create_task(_risk_loop(comp)))
+        tasks.append(asyncio.create_task(ws_module.start_broadcast_loop(comp)))
+        tasks.append(asyncio.create_task(_external_vol_loop(comp)))
+
+    if tasks:
+        logger.info("Protocol running. Background tasks started: %s", len(tasks))
+    else:
+        logger.info("Protocol running. Background tasks disabled.")
+
+    yield
+
+    # Shutdown with timeout
+    logger.info("Shutting down...")
+    for task in tasks:
+        task.cancel()
+    if comp.exchange_client:
+        await comp.exchange_client.close()
+    if comp.ws_feed:
+        await comp.ws_feed.disconnect()
+    await close_engine()
+    logger.info("Shutdown complete.")
+
+
+# ── Background loops (ported from TS components.ts) ──
+
+async def _rest_price_poll_loop(comp: Components, last_exchange_update: dict[str, float]) -> None:
+    """Periodic Pacifica REST /info/prices poll — robust backup for the WS feed.
+
+    The WS feed is the primary price source, but if it disconnects silently the
+    simulator takes over and drifts. This loop keeps the spot cache honest by
+    pulling fresh prices on a fixed cadence regardless of WS state.
+    """
+    api_url = comp.data_api_url or os.environ.get("PACIFICA_DATA_API_URL", DATA_REST_URL)
+    try:
+        interval = max(1.0, float(os.environ.get("PACIFICA_REST_POLL_SEC", "15")))
+    except ValueError:
+        interval = 15.0
+    logger.info("REST price poll loop started: %s every %.1fs", api_url, interval)
+
+    last_ok = True
+    while True:
+        try:
+            prices = await asyncio.to_thread(
+                _bootstrap_public_spots, api_url, comp.active_symbols
+            )
+        except Exception as exc:
+            prices = {}
+            if last_ok:
+                logger.warning("REST price poll failed: %s", exc)
+            last_ok = False
+        else:
+            if prices:
+                now = time.time()
+                for symbol, price in prices.items():
+                    comp.update_spot(symbol, price)
+                    last_exchange_update[symbol] = now
+                if not last_ok:
+                    logger.info("REST price poll recovered: %s", prices)
+                last_ok = True
+            elif last_ok:
+                logger.warning("REST price poll returned no prices for %s", comp.active_symbols)
+                last_ok = False
+        await asyncio.sleep(interval)
+
+
+async def _price_sim_loop(comp: Components, last_exchange_update: dict[str, float]) -> None:
+    """GBM price simulator — fallback when Pacifica feed is stale."""
+    current = comp.get_spot_prices()
+    ASSETS = {
+        "BTC": {"price": current.get("BTC", 84000.0), "vol": 0.0008},
+        "ETH": {"price": current.get("ETH", 1600.0),  "vol": 0.0012},
+        "SOL": {"price": current.get("SOL", 130.0),    "vol": 0.0018},
+        "HYPE": {"price": current.get("HYPE", 15.0),   "vol": 0.0025},
+    }
+    # Only simulate after 60s without exchange data — avoid overriding real prices
+    STALE_THRESHOLD = 60.0
+
+    while True:
+        now = time.time()
+        spots = comp.get_spot_prices()
+        for symbol, cfg in ASSETS.items():
+            last_upd = last_exchange_update.get(symbol, 0)
+            if now - last_upd < STALE_THRESHOLD:
+                # Exchange is live — sync sim price to real price
+                cfg["price"] = spots.get(symbol, cfg["price"])
+            else:
+                # Exchange stale — simulate with zero drift (mean-reverting noise only)
+                z = random.gauss(0, 1)
+                new_price = cfg["price"] * math.exp(cfg["vol"] * z)
+                cfg["price"] = new_price
+                comp.update_spot(symbol, round(new_price, 2))
+        await asyncio.sleep(5.0)
+
+
+async def _funding_loop(comp: Components) -> None:
+    """Hourly funding settlement."""
+    if comp.funding_engine is None:
+        return
+    while True:
+        wait = comp.funding_engine.seconds_until_next_settlement
+        if wait > 0:
+            await asyncio.sleep(min(wait, 60.0))
+            continue
+        try:
+            spot_prices = comp.get_spot_prices()
+            events = await comp.funding_engine.settle_all(spot_prices)
+            if events:
+                logger.info("Funding settled: %s positions", len(events))
+        except Exception as exc:
+            report_error(exc, component="funding-engine", operation="settle_all")
+        await asyncio.sleep(60.0)
+
+
+async def _hedge_loop(comp: Components) -> None:
+    """Continuous delta hedge monitoring (every 5s)."""
+    while True:
+        try:
+            if comp.hedge_engine is None:
+                await asyncio.sleep(5.0)
+                continue
+            assets = await state.get_open_position_assets()
+            for asset in assets:
+                await comp.hedge_engine.check_and_rebalance(asset)
+        except Exception as exc:
+            report_error(exc, component="hedge-engine", operation="check_and_rebalance")
+        await asyncio.sleep(5.0)
+
+
+async def _risk_loop(comp: Components) -> None:
+    """Combined mark + risk loop (every 5s) — ported from TS Bug #9 fix."""
+    if comp.options_book is None or comp.risk_engine is None:
+        return
+    while True:
+        try:
+            spot_prices = comp.get_spot_prices()
+            if not spot_prices:
+                await asyncio.sleep(5.0)
+                continue
+
+            # 1. Update marks
+            await comp.options_book.update_marks(spot_prices)
+
+            # 2. Record funding mark samples
+            await _record_funding_marks(comp, spot_prices)
+
+            # 3. Check vol spike
+            _update_vol_halt_state(comp)
+
+            # 4. Risk checks (immediately after fresh marks)
+            events = await comp.risk_engine.check_all(spot_prices)
+            if events:
+                logger.warning("Risk events: %s", [e.alert.value for e in events])
+
+            # 5. Execute pending liquidations
+            users = await state.users_with_open_positions()
+            for user in users:
+                account = await state.get_account(user)
+                if not account or not account.pending_liquidation:
+                    continue
+                if comp.order_engine:
+                    await comp.order_engine.cancel_all_for_user(user)
+                await comp.risk_engine.refresh_account_state(user, spot_prices)
+            await comp.options_book.process_pending_liquidations(spot_prices)
+
+        except Exception as exc:
+            report_error(exc, component="mark+risk", operation="update_marks+check_all")
+        await asyncio.sleep(5.0)
+
+
+async def _record_funding_marks(comp: Components, spot_prices: dict[str, float]) -> None:
+    """Record mark samples for all open positions so funding settles on live TWAP."""
+    if comp.funding_engine is None:
+        return
+    positions = await state.get_open_positions()
+    for pos in positions:
+        spot = spot_prices.get(pos.asset)
+        if not spot or spot <= 0:
+            continue
+        sigma = comp._get_vol_surface(pos.asset).get_vol(pos.strike, spot) if comp.vol_surface else (pos.entry_iv or 0.60)
+        await comp.funding_engine.record_mark(pos.id, pos.asset, pos.strike, pos.option_type, spot, sigma)
+
+
+async def _external_vol_loop(comp: Components) -> None:
+    """Fetch Deribit ATM IV every 30s to anchor our vol surface (Paradex-style)."""
+    try:
+        from pricing.deribit_vol import fetch_deribit_iv
+    except ImportError:
+        logger.warning("[external_vol] pricing.deribit_vol not available — skipping external IV")
+        return
+
+    while True:
+        for asset in ("BTC", "ETH"):
+            try:
+                ext = await fetch_deribit_iv(asset)
+                if ext and ext.atm_iv > 0:
+                    surface = comp._get_vol_surface(asset)
+                    surface.update_external_iv(
+                        atm_iv=ext.atm_iv,
+                        surface=ext.surface if ext.surface else None,
+                    )
+            except Exception as exc:
+                logger.debug("[external_vol] %s fetch failed: %s", asset, exc)
+        await asyncio.sleep(30.0)
+
+
+def _update_vol_halt_state(comp: Components) -> None:
+    if comp.risk_engine is None:
+        return
+    for symbol in comp.active_symbols:
+        realized_5m = comp.get_recent_realized_vol(symbol)
+        if realized_5m is None:
+            continue
+        surface = comp._vol_surfaces.get(symbol)
+        base_vol = surface.base_vol if surface and surface.is_ready else 0.60
+        comp.risk_engine.check_vol_spike(realized_5m, base_vol)
+
+
+# ── App factory ──
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+
+    app = FastAPI(
+        title="Perennia — Everlasting Options Protocol",
+        version="0.2.0",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.CORS_ALLOWED_ORIGINS.split(",") if settings.CORS_ALLOWED_ORIGINS != "*" else ["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Rate limiter middleware
+    rate_limiter = FixedWindowRateLimiter(
+        window_ms=settings.RATE_LIMIT_WINDOW_MS,
+        max_requests=settings.RATE_LIMIT_MAX_REQUESTS,
+    )
+
+    @app.middleware("http")
+    async def rate_limit_middleware(request: Request, call_next):
+        key = f"{request.client.host}:{request.method}" if request.client else "unknown"
+        decision = rate_limiter.check(key)
+        if not decision.allowed:
+            return JSONResponse(
+                status_code=429,
+                content={"code": "rate_limited", "message": "Too many requests, please retry shortly"},
+            )
+        response = await call_next(request)
+        return response
+
+    # Log Pydantic validation errors so we can see exactly what failed
+    from fastapi.exceptions import RequestValidationError
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(request: Request, exc: RequestValidationError):
+        body = await request.body()
+        logger.warning(
+            "422 Validation Error on %s %s — body=%s errors=%s",
+            request.method, request.url.path, body.decode("utf-8", errors="replace")[:500], exc.errors(),
+        )
+        return JSONResponse(
+            status_code=422,
+            content={"detail": exc.errors(), "body": body.decode("utf-8", errors="replace")[:500]},
+        )
+
+    # Global AuthError handler
+    @app.exception_handler(AuthError)
+    async def auth_error_handler(request: Request, exc: AuthError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"code": exc.code, "message": str(exc)},
+        )
+
+    # Routes (all under /api prefix)
+    app.include_router(auth.router, prefix="/api")
+    app.include_router(market.router, prefix="/api")
+    app.include_router(options.router, prefix="/api")
+    app.include_router(positions.router, prefix="/api")
+    app.include_router(funding.router, prefix="/api")
+    app.include_router(collateral.router, prefix="/api")
+    app.include_router(strategies.router, prefix="/api")
+    app.include_router(rpc.router, prefix="/api")
+
+    # WebSocket endpoint
+    @app.websocket("/ws")
+    async def ws_endpoint(websocket: WebSocket):
+        comp = app.state.components
+        await ws_module.websocket_endpoint(websocket, comp)
+
+    # Health check
+    @app.get("/health")
+    async def health():
+        comp = app.state.components
+        return {
+            "status": "ok",
+            "service": "perennia-python",
+            "positions": await state.position_count(),
+            "hedge_enabled": comp.hedge_engine is not None,
+            "funding_next_in": round(comp.funding_engine.seconds_until_next_settlement) if comp.funding_engine else 0,
+            "trading_halted": comp.risk_engine.is_halted if comp.risk_engine else False,
+        }
+
+    return app
+
+
+app = create_app()

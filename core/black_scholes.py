@@ -1,0 +1,285 @@
+"""
+Black-Scholes pricing engine.
+
+All functions are pure — no state, no I/O.
+Conventions:
+  - S: spot price
+  - K: strike price
+  - T: time to expiry in years (T > 0 for BS, T = 0 returns intrinsic)
+  - sigma: annualized volatility
+  - r: risk-free rate (default 0 for crypto)
+  - Theta returned per HOUR (not per year) to match Pacifica's funding cycle
+"""
+
+from __future__ import annotations
+
+import math
+
+from core.types import Greeks, OptionType
+
+# ── standard normal CDF & PDF (no scipy dependency for core) ──
+
+_INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
+_SQRT_2 = math.sqrt(2.0)
+
+
+def _norm_pdf(x: float) -> float:
+    return _INV_SQRT_2PI * math.exp(-0.5 * x * x)
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / _SQRT_2))
+
+
+# ── core d1/d2 ──
+
+def _d1d2(S: float, K: float, T: float, sigma: float, r: float) -> tuple[float, float]:
+    sqrt_T = math.sqrt(T)
+    d1 = (math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / (sigma * sqrt_T)
+    d2 = d1 - sigma * sqrt_T
+    return d1, d2
+
+
+# ── pricing ──
+
+def bs_price(
+    S: float,
+    K: float,
+    T: float,
+    sigma: float,
+    r: float = 0.0,
+    option_type: OptionType = OptionType.CALL,
+) -> float:
+    """
+    Black-Scholes European option price.
+    Returns intrinsic value when T <= 0.
+    """
+    if T <= 0.0:
+        if option_type == OptionType.CALL:
+            return max(S - K, 0.0)
+        return max(K - S, 0.0)
+
+    if sigma <= 0.0:
+        # zero vol → deterministic payoff
+        df = math.exp(-r * T)
+        if option_type == OptionType.CALL:
+            return max(S - K * df, 0.0)
+        return max(K * df - S, 0.0)
+
+    d1, d2 = _d1d2(S, K, T, sigma, r)
+
+    if option_type == OptionType.CALL:
+        return S * _norm_cdf(d1) - K * math.exp(-r * T) * _norm_cdf(d2)
+    # put via put-call parity internals
+    return K * math.exp(-r * T) * _norm_cdf(-d2) - S * _norm_cdf(-d1)
+
+
+def intrinsic(S: float, K: float, option_type: OptionType) -> float:
+    if option_type == OptionType.CALL:
+        return max(S - K, 0.0)
+    return max(K - S, 0.0)
+
+
+# ── greeks ──
+
+def bs_delta(
+    S: float, K: float, T: float, sigma: float, r: float = 0.0,
+    option_type: OptionType = OptionType.CALL,
+) -> float:
+    if T <= 0.0 or sigma <= 0.0:
+        # zero vol/time → step function delta
+        if option_type == OptionType.CALL:
+            return 1.0 if S > K else (0.5 if S == K else 0.0)
+        return -1.0 if S < K else (-0.5 if S == K else 0.0)
+
+    d1, _ = _d1d2(S, K, T, sigma, r)
+    if option_type == OptionType.CALL:
+        return _norm_cdf(d1)
+    return _norm_cdf(d1) - 1.0
+
+
+def bs_gamma(
+    S: float, K: float, T: float, sigma: float, r: float = 0.0,
+) -> float:
+    """Gamma is the same for calls and puts."""
+    if T <= 0.0 or sigma <= 0.0:
+        return 0.0
+    d1, _ = _d1d2(S, K, T, sigma, r)
+    return _norm_pdf(d1) / (S * sigma * math.sqrt(T))
+
+
+def bs_theta(
+    S: float, K: float, T: float, sigma: float, r: float = 0.0,
+    option_type: OptionType = OptionType.CALL,
+) -> float:
+    """
+    Theta per HOUR (not per year).
+    Negative for long options (time decay costs you).
+    """
+    if T <= 0.0 or sigma <= 0.0:
+        return 0.0
+
+    d1, d2 = _d1d2(S, K, T, sigma, r)
+    sqrt_T = math.sqrt(T)
+
+    # theta per year first
+    term1 = -(S * _norm_pdf(d1) * sigma) / (2.0 * sqrt_T)
+
+    if option_type == OptionType.CALL:
+        theta_annual = term1 - r * K * math.exp(-r * T) * _norm_cdf(d2)
+    else:
+        theta_annual = term1 + r * K * math.exp(-r * T) * _norm_cdf(-d2)
+
+    # convert to per hour
+    return theta_annual / 8760.0
+
+
+def bs_vega(
+    S: float, K: float, T: float, sigma: float, r: float = 0.0,
+) -> float:
+    """
+    Vega: price change per 1% (0.01) change in vol.
+    Same for calls and puts.
+    """
+    if T <= 0.0 or sigma <= 0.0:
+        return 0.0
+    d1, _ = _d1d2(S, K, T, sigma, r)
+    # standard vega is per unit vol, we return per 0.01 vol change
+    return S * _norm_pdf(d1) * math.sqrt(T) * 0.01
+
+
+def bs_rho(
+    S: float, K: float, T: float, sigma: float, r: float = 0.0,
+    option_type: OptionType = OptionType.CALL,
+) -> float:
+    """Rho: price change per 1% (0.01) change in rate."""
+    if T <= 0.0:
+        return 0.0
+    _, d2 = _d1d2(S, K, T, sigma, r)
+    if option_type == OptionType.CALL:
+        return K * T * math.exp(-r * T) * _norm_cdf(d2) * 0.01
+    return -K * T * math.exp(-r * T) * _norm_cdf(-d2) * 0.01
+
+
+def bs_greeks(
+    S: float, K: float, T: float, sigma: float, r: float = 0.0,
+    option_type: OptionType = OptionType.CALL,
+) -> Greeks:
+    """Compute all Greeks in a single pass (shares d1/d2 computation)."""
+    if T <= 0.0 or sigma <= 0.0:
+        return Greeks(
+            delta=bs_delta(S, K, T, sigma, r, option_type),
+            gamma=0.0,
+            theta=0.0,
+            vega=0.0,
+            rho=0.0,
+        )
+
+    d1, d2 = _d1d2(S, K, T, sigma, r)
+    sqrt_T = math.sqrt(T)
+    pdf_d1 = _norm_pdf(d1)
+    cdf_d1 = _norm_cdf(d1)
+    cdf_d2 = _norm_cdf(d2)
+    df = math.exp(-r * T)
+
+    # gamma (same for call/put)
+    gamma = pdf_d1 / (S * sigma * sqrt_T)
+
+    # vega (same for call/put, per 0.01 vol)
+    vega = S * pdf_d1 * sqrt_T * 0.01
+
+    if option_type == OptionType.CALL:
+        delta = cdf_d1
+        theta_annual = -(S * pdf_d1 * sigma) / (2.0 * sqrt_T) - r * K * df * cdf_d2
+        rho = K * T * df * cdf_d2 * 0.01
+    else:
+        delta = cdf_d1 - 1.0
+        theta_annual = -(S * pdf_d1 * sigma) / (2.0 * sqrt_T) + r * K * df * _norm_cdf(-d2)
+        rho = -K * T * df * _norm_cdf(-d2) * 0.01
+
+    return Greeks(
+        delta=delta,
+        gamma=gamma,
+        theta=theta_annual / 8760.0,  # per hour
+        vega=vega,
+        rho=rho,
+    )
+
+
+# ── implied volatility (Newton-Raphson) ──
+
+def implied_vol(
+    price: float,
+    S: float,
+    K: float,
+    T: float,
+    r: float = 0.0,
+    option_type: OptionType = OptionType.CALL,
+    initial_guess: float = 0.5,
+    tol: float = 1e-8,
+    max_iter: int = 100,
+) -> float | None:
+    """
+    Newton-Raphson IV inversion.
+    Returns None if no convergence (e.g., arbitrage-violating price).
+    """
+    if T <= 0.0:
+        return None
+
+    # bounds check: price must be above intrinsic
+    intr = intrinsic(S, K, option_type)
+    if price <= intr:
+        return None
+
+    # upper bound: price can't exceed S (call) or K*df (put)
+    df = math.exp(-r * T)
+    if option_type == OptionType.CALL and price >= S:
+        return None
+    if option_type == OptionType.PUT and price >= K * df:
+        return None
+
+    sigma = initial_guess
+
+    for _ in range(max_iter):
+        if sigma <= 1e-10:
+            sigma = 0.001  # floor to avoid div by zero
+
+        bs_val = bs_price(S, K, T, sigma, r, option_type)
+        diff = bs_val - price
+
+        if abs(diff) < tol:
+            return sigma
+
+        # vega for Newton step (raw vega, not per 0.01)
+        d1, _ = _d1d2(S, K, T, sigma, r)
+        raw_vega = S * _norm_pdf(d1) * math.sqrt(T)
+
+        if raw_vega < 1e-12:
+            # vega too small, switch to bisection fallback
+            break
+
+        sigma -= diff / raw_vega
+
+        # keep sigma positive and reasonable
+        sigma = max(sigma, 1e-6)
+        sigma = min(sigma, 10.0)  # 1000% vol cap
+
+    # fallback: bisection
+    return _iv_bisection(price, S, K, T, r, option_type, tol)
+
+
+def _iv_bisection(
+    price: float, S: float, K: float, T: float, r: float,
+    option_type: OptionType, tol: float,
+) -> float | None:
+    lo, hi = 0.001, 10.0
+    for _ in range(200):
+        mid = (lo + hi) / 2.0
+        bs_val = bs_price(S, K, T, mid, r, option_type)
+        if abs(bs_val - price) < tol:
+            return mid
+        if bs_val > price:
+            hi = mid
+        else:
+            lo = mid
+    return (lo + hi) / 2.0  # best effort

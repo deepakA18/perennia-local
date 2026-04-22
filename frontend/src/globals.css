@@ -1,0 +1,211 @@
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Outfit:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-primary: #0a0c10;
+  --bg-secondary: #12151c;
+  --bg-elevated: #181c24;
+  --bg-input: #0e1016;
+  --border: #2a2e38;
+  --border-active: #3a3f4c;
+  --text-primary: #e8ecf4;
+  --text-secondary: #9aa3b8;
+  --text-muted: #5c6478;
+  --bid: #00d492;
+  --bid-bg: rgba(0, 212, 146, 0.12);
+  --ask: #ff5068;
+  --ask-bg: rgba(255, 80, 104, 0.12);
+  --profit: #00d492;
+  --loss: #ff5068;
+  --accent: #00e5ff;
+  --warning: #00e5ff;
+}
+
+html, body, #root {
+  min-height: 100%;
+}
+
+body {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: 'JetBrains Mono', 'SFMono-Regular', 'Menlo', monospace;
+  text-rendering: geometricPrecision;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+::selection {
+  background: rgba(0, 229, 255, 0.28);
+  color: #f8fafc;
+}
+
+::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+* {
+  scrollbar-width: none;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #4a5060;
+}
+
+.tabular-nums { font-variant-numeric: tabular-nums; }
+
+/* ── Themed selects — matches terminal aesthetic ── */
+select {
+  color-scheme: var(--color-scheme, dark);
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  padding: 4px 24px 4px 8px;
+  border-radius: 0;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg width='8' height='5' viewBox='0 0 8 5' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M1 1l3 3 3-3' stroke='%235c6478' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  transition: border-color 0.12s;
+}
+
+select:hover {
+  border-color: var(--accent);
+}
+
+select:focus {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.15);
+}
+
+select option {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  padding: 6px 10px;
+}
+
+select option:checked {
+  background: rgba(0, 229, 255, 0.12);
+}
+
+/* ── Themed inputs ── */
+input[type="number"] {
+  color-scheme: var(--color-scheme, dark);
+}
+
+input[type="number"]:focus,
+input[type="text"]:focus {
+  border-color: var(--accent) !important;
+  outline: none;
+  box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.15);
+}
+
+/* ── Loading spinner ── */
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pulse-dim {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%       { opacity: 0.4; transform: scale(0.75); }
+}
+
+.chain-spinner {
+  width: 20px;
+  height: 20px;
+  border: 2px solid #2a2e38;
+  border-top-color: #00e5ff;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+.chain-loading-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 12, 16, 0.65);
+  z-index: 20;
+  backdrop-filter: blur(1px);
+  transition: opacity 0.15s ease;
+}
+
+.chain-loading-label {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  color: #00e5ff;
+  animation: pulse-dim 1.2s ease-in-out infinite;
+}
+
+/* ── Price flash animations ── */
+@keyframes flash-up {
+  0%   { background-color: rgba(0, 212, 146, 0.45); }
+  40%  { background-color: rgba(0, 212, 146, 0.18); }
+  100% { background-color: transparent; }
+}
+
+@keyframes flash-down {
+  0%   { background-color: rgba(255, 80, 104, 0.45); }
+  40%  { background-color: rgba(255, 80, 104, 0.18); }
+  100% { background-color: transparent; }
+}
+
+.flash-up {
+  animation: flash-up 0.45s ease-out;
+}
+
+.flash-down {
+  animation: flash-down 0.45s ease-out;
+}
+
+/* Tabular nums for price cells so digits don't shift width */
+.price-cell {
+  font-variant-numeric: tabular-nums;
+  transition: color 0.15s ease;
+}
+
+/* Hide scrollbar on strike panel (synced from siblings) */
+.strike-panel { scrollbar-width: none; }
+.strike-panel::-webkit-scrollbar { display: none; }
+
+/* ── Chain row hover (CSS-only, avoids React state re-renders) ── */
+.chain-row:hover > td {
+  background: var(--bg-elevated) !important;
+}
+
+/* ── Responsive: mobile (<640px) ── */
+@media (max-width: 639px) {
+  .header-brand { display: none; }
+  .header-wallet-text { font-size: 10px; }
+}
+
+/* ── Responsive: tablet (640-1023px) ── */
+@media (min-width: 640px) and (max-width: 1023px) {
+  .header-brand { font-size: 11px !important; }
+}
+
+/* ── Touch-friendly targets on small screens ── */
+@media (max-width: 1023px) {
+  button, select, input { min-height: 36px; }
+}

@@ -1,0 +1,471 @@
+"""
+Order engine — order submission, fill settlement, evaluation, expiration.
+
+Port of backend/src/engine/order-engine.ts.
+Supports: market, limit, stop, stop_limit orders.
+Durations: GTC, IOC, FOK, Day.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from engine import state
+from engine.hedge_engine import HedgeEngine
+from engine.options_book import OptionsBook, TradeError
+from engine.quote_engine import OptionQuote, QuoteEngine
+from engine.risk_engine import RiskEngine
+
+logger = logging.getLogger(__name__)
+
+EPSILON = 1e-8
+
+
+def _next_utc_midnight() -> datetime:
+    now = datetime.now(timezone.utc)
+    return datetime(now.year, now.month, now.day, tzinfo=timezone.utc).replace(
+        day=now.day + 1, hour=0, minute=0, second=0, microsecond=0,
+    )
+
+
+@dataclass
+class OrderInput:
+    user: str
+    asset: str
+    strike: float
+    option_type: str  # "call" | "put"
+    is_long: bool
+    size: float
+    order_type: str  # "market" | "limit" | "stop" | "stop_limit"
+    duration: str = "GTC"  # "GTC" | "IOC" | "FOK" | "Day"
+    limit_price: float | None = None
+    stop_price: float | None = None
+
+    def validate(self) -> None:
+        if self.order_type in ("limit", "stop_limit") and self.limit_price is None:
+            raise TradeError("limitPrice is required for limit and stop_limit orders", "invalid_request", 400)
+        if self.order_type in ("stop", "stop_limit") and self.stop_price is None:
+            raise TradeError("stopPrice is required for stop and stop_limit orders", "invalid_request", 400)
+        if self.size <= 0:
+            raise TradeError("size must be positive", "invalid_request", 400)
+        if self.strike <= 0:
+            raise TradeError("strike must be positive", "invalid_request", 400)
+
+
+class OrderEngine:
+    def __init__(
+        self,
+        options_book: OptionsBook,
+        quote_engine: QuoteEngine,
+        risk_engine: RiskEngine,
+        hedge_engine: HedgeEngine | None,
+        get_fresh_spot: Callable[[str, float], float | None],
+        get_spot_prices: Callable[[], dict[str, float]],
+        get_vol: Callable[[str], float | None],
+        quote_ttl_sec: float = 10.0,
+    ) -> None:
+        self.options_book = options_book
+        self.quote_engine = quote_engine
+        self.risk_engine = risk_engine
+        self.hedge_engine = hedge_engine
+        self.get_fresh_spot = get_fresh_spot
+        self.get_spot_prices = get_spot_prices
+        self.get_vol = get_vol
+        self.quote_ttl_sec = quote_ttl_sec
+
+    def _margin_per_unit(self, is_long: bool, quote: OptionQuote, execution_price: float) -> float:
+        return max(quote.margin_required, execution_price) if is_long else quote.margin_required
+
+    def _remaining_size(self, order: Any) -> float:
+        return max(0, order.size - order.filled_size)
+
+    def _order_expires_at(self, duration: str) -> datetime | None:
+        return _next_utc_midnight() if duration == "Day" else None
+
+    async def _get_live_quote(
+        self, asset: str, strike: float, option_type: str,
+    ) -> dict[str, Any] | None:
+        spot = self.get_fresh_spot(asset, self.quote_ttl_sec)
+        if spot is None:
+            return None
+        vol = self.get_vol(asset)
+        if vol is None:
+            return None
+        from core.types import OptionType as OT
+        ot = OT(option_type)
+        quote = self.quote_engine.quote(asset, strike, spot, ot)
+        return {"spot": spot, "vol": vol, "quote": quote}
+
+    async def _get_effective_price(
+        self, asset: str, is_long: bool, size: float, quote: OptionQuote,
+    ) -> dict[str, Any]:
+        delta_amount = (1 if is_long else -1) * quote.delta * size
+        if self.hedge_engine:
+            hedge_estimate = await self.hedge_engine.estimate_hedge_cost(asset, delta_amount)
+        else:
+            hedge_estimate = {"available": True, "totalCost": 0, "slippageCost": 0, "feeCost": 0}
+
+        hedge_per_unit = (
+            hedge_estimate["totalCost"] / size
+            if hedge_estimate["available"] and size > EPSILON
+            else 0
+        )
+        effective_ask = quote.ask + hedge_per_unit
+        effective_bid = max(0, quote.bid - hedge_per_unit)
+
+        return {
+            "hedge_estimate": hedge_estimate,
+            "hedge_per_unit": hedge_per_unit,
+            "effective_ask": effective_ask,
+            "effective_bid": effective_bid,
+            "marketable_against_limit": lambda lp: lp >= effective_ask if is_long else lp <= effective_bid,
+            "execution_price": lambda: effective_ask if is_long else effective_bid,
+        }
+
+    async def _settle_fill(
+        self,
+        order_id: str,
+        order_like: Any,
+        ctx: dict[str, Any],
+    ) -> Any:
+        fill_margin = max(0, self._margin_per_unit(order_like.is_long, ctx["quote"], ctx["execution_price"]) * ctx["fill_size"])
+        reserved_margin_credit = max(0, min(order_like.margin_reserved, fill_margin))
+
+        result = await self.options_book.open_position(
+            user=order_like.user,
+            asset=order_like.asset,
+            strike=order_like.strike,
+            option_type=order_like.option_type,
+            is_long=order_like.is_long,
+            size=ctx["fill_size"],
+            spot=ctx["spot"],
+            sigma=ctx["vol"],
+            execution_mark=ctx["execution_price"],
+            reserved_margin_credit=reserved_margin_credit,
+        )
+
+        position_id = result.get("position", {}).get("id") if isinstance(result.get("position"), dict) else None
+
+        await state.add_order_fill({
+            "order_id": order_id,
+            "position_id": position_id,
+            "fill_size": ctx["fill_size"],
+            "fill_price": ctx["execution_price"],
+            "hedge_cost": ctx.get("hedge_cost_total", 0),
+        })
+
+        next_filled_size = order_like.filled_size + ctx["fill_size"]
+        remaining_size = max(0, order_like.size - next_filled_size)
+        remaining_margin = max(0, order_like.margin_reserved - reserved_margin_credit)
+
+        final_status = ctx.get("final_status")
+        if final_status is None:
+            if remaining_size <= EPSILON:
+                final_status = state.OptionsOrderStatus.FILLED
+            elif ctx.get("keep_order_open"):
+                final_status = state.OptionsOrderStatus.PARTIALLY_FILLED
+            else:
+                final_status = state.OptionsOrderStatus.CANCELLED
+
+        return await state.update_order(order_id, {
+            "filled_size": next_filled_size,
+            "margin_reserved": 0 if remaining_size <= EPSILON else remaining_margin,
+            "status": final_status,
+            "last_error": ctx.get("last_error"),
+            "rejection_reason": ctx.get("rejection_reason"),
+        })
+
+    async def _reject_order(self, order_id: str, message: str) -> Any:
+        return await state.update_order(order_id, {
+            "status": state.OptionsOrderStatus.REJECTED,
+            "margin_reserved": 0,
+            "last_error": message,
+            "rejection_reason": message,
+        })
+
+    async def submit_order(self, raw_input: OrderInput) -> Any:
+        raw_input.validate()
+        input = raw_input
+
+        live = await self._get_live_quote(input.asset, input.strike, input.option_type)
+        if not live:
+            raise TradeError("Live market data unavailable or stale", "stale_market_data", 503)
+
+        await self.risk_engine.refresh_account_state(input.user, self.get_spot_prices())
+
+        execution_reference = (
+            input.limit_price
+            if input.order_type in ("limit", "stop_limit") and input.limit_price is not None
+            else (live["quote"].ask if input.is_long else live["quote"].bid)
+        )
+        margin_reserved = self._margin_per_unit(input.is_long, live["quote"], execution_reference) * input.size
+
+        order = await state.create_order({
+            "user": input.user,
+            "asset": input.asset,
+            "strike": input.strike,
+            "option_type": input.option_type,
+            "is_long": input.is_long,
+            "size": input.size,
+            "limit_price": input.limit_price,
+            "stop_price": input.stop_price,
+            "order_type": input.order_type,
+            "duration": input.duration,
+            "status": (
+                state.OptionsOrderStatus.CREATED
+                if input.order_type in ("stop", "stop_limit")
+                else state.OptionsOrderStatus.OPEN
+            ),
+            "margin_reserved": margin_reserved,
+            "expires_at": self._order_expires_at(input.duration),
+        })
+
+        # Stop/stop-limit: just queue, don't fill yet
+        if input.order_type in ("stop", "stop_limit"):
+            return await state.get_order(order.id)
+
+        # Market order: fill immediately
+        if input.order_type == "market":
+            if self.risk_engine.is_halted:
+                return await self._reject_order(order.id, "Trading halted by volatility circuit breaker")
+            try:
+                return await self._settle_fill(order.id, order, {
+                    "spot": live["spot"],
+                    "vol": live["vol"],
+                    "quote": live["quote"],
+                    "execution_price": live["quote"].ask if input.is_long else live["quote"].bid,
+                    "fill_size": input.size,
+                })
+            except Exception as e:
+                return await self._reject_order(order.id, str(e))
+
+        # Limit order: check if immediately marketable
+        effective = await self._get_effective_price(input.asset, input.is_long, input.size, live["quote"])
+        quote_size = live["quote"].ask_size if input.is_long else live["quote"].bid_size
+        marketable = effective["hedge_estimate"]["available"] and effective["marketable_against_limit"](input.limit_price)
+        fill_size = min(input.size, quote_size) if marketable else 0
+
+        # FOK: must fill entirely or reject
+        if input.duration == "FOK":
+            if not marketable or fill_size + EPSILON < input.size:
+                return await self._reject_order(order.id, "FOK order could not be fully filled at the limit price")
+            try:
+                filled = await self._settle_fill(order.id, order, {
+                    "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
+                    "execution_price": effective["execution_price"](),
+                    "fill_size": input.size,
+                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"],
+                })
+            except Exception as e:
+                return await self._reject_order(order.id, str(e))
+            return filled
+
+        # IOC: fill what's available, cancel rest
+        if input.duration == "IOC":
+            if fill_size <= EPSILON:
+                return await state.update_order(order.id, {
+                    "status": state.OptionsOrderStatus.CANCELLED,
+                    "margin_reserved": 0,
+                    "last_error": "IOC order was not marketable",
+                })
+            try:
+                filled = await self._settle_fill(order.id, order, {
+                    "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
+                    "execution_price": effective["execution_price"](),
+                    "fill_size": fill_size,
+                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"] * (fill_size / input.size),
+                    "keep_order_open": False,
+                })
+            except Exception as e:
+                return await self._reject_order(order.id, str(e))
+            return filled
+
+        # GTC/Day limit: fill partial if marketable, rest stays open
+        if marketable and not self.risk_engine.is_halted and fill_size > EPSILON:
+            try:
+                filled = await self._settle_fill(order.id, order, {
+                    "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
+                    "execution_price": effective["execution_price"](),
+                    "fill_size": fill_size,
+                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"] * (fill_size / input.size),
+                    "keep_order_open": fill_size + EPSILON < input.size,
+                })
+            except Exception as e:
+                return await self._reject_order(order.id, str(e))
+            return filled
+
+        # Not marketable — leave as resting order
+        return await state.get_order(order.id)
+
+    async def evaluate_open_orders(self) -> list[Any]:
+        if self.risk_engine.is_halted:
+            return []
+
+        orders = await state.get_open_orders()
+        limit_orders = [
+            o for o in orders
+            if o.order_type == "limit" or (o.order_type == "stop_limit" and o.triggered_at is not None)
+        ]
+
+        results = []
+        hedge_assets: set[str] = set()
+
+        for order in limit_orders:
+            remaining = self._remaining_size(order)
+            if remaining <= EPSILON:
+                continue
+
+            live = await self._get_live_quote(order.asset, order.strike, order.option_type)
+            if not live:
+                continue
+
+            effective = await self._get_effective_price(order.asset, order.is_long, remaining, live["quote"])
+            if not effective["hedge_estimate"]["available"] or order.limit_price is None:
+                continue
+            if not effective["marketable_against_limit"](order.limit_price):
+                continue
+
+            quote_size = live["quote"].ask_size if order.is_long else live["quote"].bid_size
+            fill_size = min(remaining, quote_size)
+            if fill_size <= EPSILON:
+                continue
+
+            try:
+                updated = await self._settle_fill(order.id, order, {
+                    "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
+                    "execution_price": effective["execution_price"](),
+                    "fill_size": fill_size,
+                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"] * (fill_size / remaining),
+                    "keep_order_open": fill_size + EPSILON < remaining,
+                })
+                results.append(updated)
+                hedge_assets.add(order.asset)
+            except TradeError as e:
+                results.append(await self._reject_order(order.id, e.detail))
+            except Exception:
+                raise
+
+        for asset in hedge_assets:
+            if self.hedge_engine:
+                await self.hedge_engine.check_and_rebalance(asset)
+
+        return results
+
+    async def evaluate_stop_orders(self) -> list[Any]:
+        if self.risk_engine.is_halted:
+            return []
+
+        orders = await state.get_open_orders()
+        stop_orders = [
+            o for o in orders
+            if o.order_type in ("stop", "stop_limit") and o.status == state.OptionsOrderStatus.CREATED
+        ]
+
+        results = []
+        hedge_assets: set[str] = set()
+
+        for order in stop_orders:
+            if order.stop_price is None:
+                continue
+            remaining = self._remaining_size(order)
+            if remaining <= EPSILON:
+                continue
+
+            live = await self._get_live_quote(order.asset, order.strike, order.option_type)
+            if not live:
+                continue
+
+            trigger_mark = live["quote"].mid
+            triggered = trigger_mark >= order.stop_price if order.is_long else trigger_mark <= order.stop_price
+            if not triggered:
+                continue
+
+            # Stop market: fill immediately at market
+            if order.order_type == "stop":
+                try:
+                    updated = await self._settle_fill(order.id, order, {
+                        "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
+                        "execution_price": live["quote"].ask if order.is_long else live["quote"].bid,
+                        "fill_size": remaining,
+                        "final_status": state.OptionsOrderStatus.FILLED,
+                    })
+                    await state.update_order(order.id, {"triggered_at": datetime.now(timezone.utc)})
+                    results.append(updated)
+                except TradeError as e:
+                    results.append(await self._reject_order(order.id, e.detail))
+                except Exception:
+                    raise
+                continue
+
+            # Stop-limit: trigger, then evaluate as limit
+            triggered_order = await state.update_order(order.id, {
+                "status": state.OptionsOrderStatus.OPEN,
+                "triggered_at": datetime.now(timezone.utc),
+            })
+            results.append(triggered_order)
+
+            effective = await self._get_effective_price(order.asset, order.is_long, remaining, live["quote"])
+            if not effective["hedge_estimate"]["available"] or order.limit_price is None:
+                continue
+            if not effective["marketable_against_limit"](order.limit_price):
+                continue
+
+            quote_size = live["quote"].ask_size if order.is_long else live["quote"].bid_size
+            fill_size = min(remaining, quote_size)
+            if fill_size <= EPSILON:
+                continue
+
+            try:
+                updated = await self._settle_fill(order.id, order, {
+                    "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
+                    "execution_price": effective["execution_price"](),
+                    "fill_size": fill_size,
+                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"] * (fill_size / remaining),
+                    "keep_order_open": fill_size + EPSILON < remaining,
+                })
+                results.append(updated)
+                hedge_assets.add(order.asset)
+            except TradeError as e:
+                results.append(await self._reject_order(order.id, e.detail))
+            except Exception:
+                raise
+
+        for asset in hedge_assets:
+            if self.hedge_engine:
+                await self.hedge_engine.check_and_rebalance(asset)
+
+        return results
+
+    async def expire_orders(self) -> list[Any]:
+        expired = await state.get_expired_orders()
+        results = []
+        for order in expired:
+            results.append(await state.update_order(order.id, {
+                "status": state.OptionsOrderStatus.EXPIRED,
+                "margin_reserved": 0,
+                "last_error": "Order expired",
+            }))
+        return results
+
+    async def cancel_order(self, id: str) -> Any:
+        order = await state.get_order(id)
+        if not order:
+            raise TradeError("Order not found", "order_not_found", 404)
+        if order.status in (
+            state.OptionsOrderStatus.CANCELLED,
+            state.OptionsOrderStatus.FILLED,
+            state.OptionsOrderStatus.EXPIRED,
+            state.OptionsOrderStatus.REJECTED,
+        ):
+            return order
+        return await state.cancel_order(id, "Cancelled by user")
+
+    async def cancel_all_for_user(self, user: str) -> list[Any]:
+        orders = await state.get_open_orders(user=user)
+        cancelled = []
+        for order in orders:
+            cancelled.append(await state.cancel_order(order.id, "Cancelled during liquidation"))
+        return cancelled

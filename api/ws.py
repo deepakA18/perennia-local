@@ -1,0 +1,249 @@
+"""
+WebSocket server — real-time streaming to frontend.
+
+Port of backend/src/ws.ts. Broadcasts every 5s:
+  quotes, positions, portfolio_greeks, hedge, spot, funding_countdown
+
+Supports user-scoped subscriptions with auth verification.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from typing import Any
+
+from fastapi import WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocketState
+
+import engine.state as state
+from api.auth import (
+    authenticate_bearer_token,
+    is_anonymous_user,
+    is_auth_enabled,
+    resolve_agent_wallet,
+)
+from api.lib.serializers import (
+    serialize_hedge_status,
+    serialize_order,
+    serialize_position,
+    serialize_quote,
+)
+
+logger = logging.getLogger(__name__)
+
+BROADCAST_INTERVAL_S = 5.0
+
+
+class ConnectionState:
+    __slots__ = ("user",)
+
+    def __init__(self) -> None:
+        self.user: str | None = None
+
+
+class ConnectionManager:
+    def __init__(self) -> None:
+        self._clients: dict[WebSocket, ConnectionState] = {}
+
+    def add(self, ws: WebSocket) -> None:
+        self._clients[ws] = ConnectionState()
+
+    def remove(self, ws: WebSocket) -> None:
+        self._clients.pop(ws, None)
+
+    def set_user(self, ws: WebSocket, user: str | None) -> None:
+        cs = self._clients.get(ws)
+        if cs:
+            cs.user = user
+
+    def entries(self) -> list[tuple[WebSocket, ConnectionState]]:
+        return list(self._clients.items())
+
+    @property
+    def size(self) -> int:
+        return len(self._clients)
+
+
+manager = ConnectionManager()
+
+
+async def websocket_endpoint(ws: WebSocket, components: Any) -> None:
+    """Handle a single WebSocket connection — subscribe, ping/pong."""
+    await ws.accept()
+    manager.add(ws)
+    logger.info("WS client connected. Total: %d", manager.size)
+
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+
+            if msg.get("type") == "ping":
+                await ws.send_json({"type": "pong"})
+
+            elif msg.get("type") == "subscribe":
+                requested_user = msg.get("user", "")
+                requested_user = requested_user.strip() if isinstance(requested_user, str) else None
+                if not requested_user:
+                    requested_user = None
+                token = msg.get("token", "")
+                token = token.strip() if isinstance(token, str) and token.strip() else None
+
+                try:
+                    if is_auth_enabled() and requested_user and not is_anonymous_user(requested_user):
+                        if token:
+                            try:
+                                identity = await authenticate_bearer_token(token)
+                                agent_wallet = await resolve_agent_wallet(identity.user_id)
+                                resolved = agent_wallet or identity.user_id
+                                manager.set_user(ws, resolved)
+                                logger.info("[ws] Subscribed user=%s (auth verified)", resolved)
+                                continue
+                            except Exception as auth_exc:
+                                # Auth failed — fall back to requested_user for data access.
+                                # REST endpoints do their own auth; WS is read-only market data + positions.
+                                logger.warning("[ws] Auth failed for user=%s (%s) — falling back to requested_user", requested_user, auth_exc)
+                        # No token or auth failed — use requested_user directly.
+                        # This ensures positions show up even when JWT expires mid-session.
+                        manager.set_user(ws, requested_user)
+                        logger.info("[ws] Subscribed user=%s (fallback)", requested_user)
+                        continue
+                    manager.set_user(ws, requested_user)
+                    logger.info("[ws] Subscribed user=%s (no-auth)", requested_user)
+                except Exception as exc:
+                    # Last resort — still set the user so positions don't disappear
+                    logger.warning("[ws] Subscribe error for user=%s: %s — setting anyway", requested_user, exc)
+                    if requested_user:
+                        manager.set_user(ws, requested_user)
+
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        manager.remove(ws)
+        logger.info("WS client disconnected. Total: %d", manager.size)
+
+
+async def start_broadcast_loop(components: Any) -> None:
+    """Background task — broadcasts market data to all connected clients every 5s."""
+    is_broadcasting = False
+
+    while True:
+        await asyncio.sleep(BROADCAST_INTERVAL_S)
+
+        if manager.size == 0 or is_broadcasting:
+            continue
+
+        is_broadcasting = True
+        try:
+            spot_prices = components.get_spot_prices()
+
+            # Build quotes
+            quotes: list[dict[str, Any]] = []
+            vol = components.get_vol("BTC")
+            btc_spot = spot_prices.get("BTC")
+            if btc_spot and vol:
+                try:
+                    chain = components.quote_engine.quote_chain("BTC", btc_spot)
+                    oi_map = await state.get_oi_by_strike("BTC")
+                    volume_map = await state.get_volume_24h_by_strike("BTC")
+                    quotes = [
+                        serialize_quote(
+                            q,
+                            open_interest=oi_map.get(f"{q.strike}:{q.option_type}", 0),
+                            volume_24h=volume_map.get(f"{q.strike}:{q.option_type}", 0),
+                        )
+                        for q in chain
+                    ]
+                except Exception as e:
+                    logger.warning("WS broadcast: quote error: %s", e)
+
+            # Hedge status — iterate all assets with open positions
+            hedge: dict[str, Any] = {}
+            if components.hedge_engine:
+                try:
+                    hedge_assets = await state.get_open_position_assets()
+                    for asset in (hedge_assets or ["BTC"]):
+                        raw_hedge = await components.hedge_engine.get_hedge_status(asset)
+                        hedge[asset] = serialize_hedge_status(raw_hedge)
+                except Exception:
+                    pass
+
+            # Funding countdown
+            funding_countdown = round(components.funding_engine.seconds_until_next_settlement)
+
+            # Per-user data cache to avoid duplicate queries
+            scoped_cache: dict[str, dict[str, Any]] = {}
+
+            for ws, conn_state in manager.entries():
+                if ws.client_state != WebSocketState.CONNECTED:
+                    try:
+                        manager.remove(ws)
+                    except Exception:
+                        pass
+                    continue
+
+                positions: list[dict[str, Any]] = []
+                orders: list[dict[str, Any]] = []
+                portfolio_greeks = {
+                    "net_delta": 0, "net_gamma": 0, "net_theta": 0, "net_vega": 0,
+                    "position_count": 0,
+                }
+
+                if conn_state.user:
+                    cached = scoped_cache.get(conn_state.user)
+                    if cached:
+                        positions = cached["positions"]
+                        orders = cached["orders"]
+                        portfolio_greeks = cached["portfolio_greeks"]
+                    else:
+                        try:
+                            raw_positions = await state.get_open_positions(user=conn_state.user)
+                            positions = [serialize_position(p) for p in raw_positions]
+
+                            raw_orders = await state.get_open_orders(user=conn_state.user)
+                            orders = [serialize_order(o) for o in raw_orders]
+
+                            greeks = await components.options_book.get_portfolio_greeks(
+                                user=conn_state.user,
+                            )
+                            portfolio_greeks = greeks
+                        except Exception:
+                            pass
+
+                        scoped_cache[conn_state.user] = {
+                            "positions": positions,
+                            "orders": orders,
+                            "portfolio_greeks": portfolio_greeks,
+                        }
+
+                try:
+                    await ws.send_json({
+                        "type": "update",
+                        "timestamp": time.time(),
+                        "spot": spot_prices,
+                        "quotes": quotes,
+                        "portfolio_greeks": portfolio_greeks,
+                        "hedge": hedge,
+                        "funding_countdown": funding_countdown,
+                        "positions": positions,
+                        "orders": orders,
+                    })
+                except Exception:
+                    # One bad socket shouldn't kill broadcast for others
+                    try:
+                        manager.remove(ws)
+                    except Exception:
+                        pass
+
+        except Exception as e:
+            logger.error("WS broadcast error: %s", e)
+        finally:
+            is_broadcasting = False
