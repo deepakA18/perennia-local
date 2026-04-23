@@ -162,9 +162,19 @@ class PacificaWebSocket:
     async def _send_subscribe(self, channel: str) -> None:
         if not self._ws:
             return
-        msg = {"method": "subscribe", "params": {"channel": channel}}
+        # Pacifica subscribe shape: {"method":"subscribe","params":{"source":"<name>","symbol":"<SYM>"}}.
+        # Shorthand strings ("prices", "trades.SOL") translate to that format.
+        # Note: the "book" source also requires an "agg_level" param (not exposed here).
+        if "." in channel:
+            source, symbol = channel.split(".", 1)
+        else:
+            source, symbol = channel, None
+        params: dict[str, Any] = {"source": source}
+        if symbol:
+            params["symbol"] = symbol
+        msg = {"method": "subscribe", "params": params}
         await self._ws.send(json.dumps(msg))
-        logger.debug(f"Subscribed: {channel}")
+        logger.debug(f"Subscribed: {msg}")
 
     async def _heartbeat(self, ws: ClientConnection) -> None:
         """Send periodic pings to keep connection alive."""

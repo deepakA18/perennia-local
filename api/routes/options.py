@@ -161,6 +161,16 @@ def _flatten_quote(q: Any) -> Any:
 # ── Routes ──
 
 
+@router.get("/options/config")
+async def get_options_config() -> Any:
+    """Trading limits the UI needs to pre-validate orders before submission."""
+    cfg = RiskConfig()
+    return {
+        "max_size_per_position": cfg.max_size_per_position,
+        "max_positions_per_user": cfg.max_positions_per_user,
+    }
+
+
 @router.get("/options/chain")
 async def get_options_chain(
     request: Request,
@@ -241,9 +251,19 @@ async def open_position(request: Request, body: OpenPositionBody) -> Any:
     # Staleness check
     snapshot = comp.get_market_snapshot(body.asset, stale_after=comp.quote_ttl_seconds)
     if snapshot.is_stale or snapshot.spot is None:
+        if snapshot.age is None:
+            detail = f"No {body.asset} price feed available"
+        else:
+            detail = f"{body.asset} spot is {snapshot.age:.1f}s old (max {comp.quote_ttl_seconds:.0f}s)"
         return JSONResponse(
             status_code=503,
-            content={"code": "stale_market_data", "message": "Live market data unavailable or stale"},
+            content={
+                "code": "stale_market_data",
+                "message": f"Live market data unavailable or stale — {detail}",
+                "asset": body.asset,
+                "age_seconds": round(snapshot.age, 2) if snapshot.age is not None else None,
+                "threshold_seconds": comp.quote_ttl_seconds,
+            },
         )
     spot = snapshot.spot
 
@@ -302,9 +322,19 @@ async def close_position(request: Request, body: ClosePositionBody) -> Any:
     # Staleness check
     snapshot = comp.get_market_snapshot(pos.asset, stale_after=comp.quote_ttl_seconds)
     if snapshot.is_stale or snapshot.spot is None:
+        if snapshot.age is None:
+            detail = f"No {pos.asset} price feed available"
+        else:
+            detail = f"{pos.asset} spot is {snapshot.age:.1f}s old (max {comp.quote_ttl_seconds:.0f}s)"
         return JSONResponse(
             status_code=503,
-            content={"code": "stale_market_data", "message": "Live market data unavailable or stale"},
+            content={
+                "code": "stale_market_data",
+                "message": f"Live market data unavailable or stale — {detail}",
+                "asset": pos.asset,
+                "age_seconds": round(snapshot.age, 2) if snapshot.age is not None else None,
+                "threshold_seconds": comp.quote_ttl_seconds,
+            },
         )
 
     try:

@@ -175,8 +175,12 @@ class Components:
     enable_background_tasks: bool = True
     data_api_url: str | None = None
 
-    market_data_stale_seconds: float = 5.0
-    quote_ttl_seconds: float = 3.0
+    market_data_stale_seconds: float = 10.0
+    # TTL for quoting/orders. Must exceed the slowest upstream feed cadence:
+    # WS trades can gap on low-volume symbols (e.g. SOL options), REST poll
+    # runs every 15s and the GBM sim every 5s, so 3s was tighter than any
+    # fallback could satisfy and caused spurious 503s even in healthy runs.
+    quote_ttl_seconds: float = 15.0
     funding_mark_stale_seconds: float = 60.0
 
     _spot_prices: dict[str, float] = field(default_factory=dict)
@@ -252,13 +256,14 @@ class Components:
         return time.time() - updated_at < self.market_data_stale_seconds
 
     def get_market_snapshot(self, symbol: str, stale_after: float | None = None) -> Any:
-        """Returns a simple snapshot object with .spot, .is_stale, .vol attributes."""
+        """Returns a simple snapshot object with .spot, .is_stale, .age, .vol attributes."""
         from dataclasses import dataclass as _dc
 
         @_dc
         class _Snap:
             spot: float | None
             is_stale: bool
+            age: float | None
             vol: float | None
 
         threshold = stale_after or self.market_data_stale_seconds
@@ -266,7 +271,7 @@ class Components:
         updated_at = self._spot_updated_at.get(symbol, 0)
         age = time.time() - updated_at if updated_at else None
         is_stale = age is None or age > threshold
-        return _Snap(spot=spot, is_stale=is_stale, vol=self.get_vol(symbol))
+        return _Snap(spot=spot, is_stale=is_stale, age=age, vol=self.get_vol(symbol))
 
     def get_vol(self, symbol: str) -> float | None:
         vol = self._realized_vols.get(symbol)
@@ -355,8 +360,10 @@ def get_components() -> Components:
     comp.data_api_url = data_api_url
     if data_ws_url:
         comp.ws_feed = PacificaWebSocket(url=data_ws_url)
+        # "prices" streams every symbol on a ~3s cadence. Per-symbol "trades"
+        # fills in between ticks when the market is active. We don't consume
+        # the "book" (orderbook) stream, so don't subscribe to it.
         for symbol in comp.active_symbols:
-            comp.ws_feed.subscribe(f"orderbook.{symbol}")
             comp.ws_feed.subscribe(f"trades.{symbol}")
         comp.ws_feed.subscribe("prices")
         logger.info("Data WS feed: %s (mainnet prices)", data_ws_url)

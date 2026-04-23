@@ -211,32 +211,11 @@ export function useSolanaDeposit() {
 
       setStatus('confirming');
 
-      // Primary: strategy-based confirmation (waits until blockhash expires, ~60-90s on devnet)
-      let primaryResult: Awaited<ReturnType<typeof connection.confirmTransaction>> | null = null;
-      try {
-        primaryResult = await connection.confirmTransaction(
-          { signature, blockhash, lastValidBlockHeight },
-          'confirmed',
-        );
-      } catch {
-        // Swallow all primary-path errors (blockhash expiry, SDK timeout, network).
-        // If the RPC is down, the poll calls below will throw to the outer catch.
-      }
-
-      if (primaryResult) {
-        if (primaryResult.value.err) {
-          throw new Error(
-            `Transaction failed on-chain: ${JSON.stringify(primaryResult.value.err)}. ` +
-            `Check signature ${signature} on Solana Explorer.`
-          );
-        }
-        setStatus('success');
-        return signature;
-      }
-
-      // Fallback: poll getSignatureStatuses up to 5 times, 3s apart
-      const MAX_POLLS = 5;
-      const POLL_INTERVAL_MS = 3_000;
+      // Poll getSignatureStatuses over HTTP. We intentionally skip
+      // connection.confirmTransaction because our RPC proxy is HTTP-only —
+      // the WebSocket signatureSubscribe would hang until blockhash expiry.
+      const POLL_INTERVAL_MS = 1_500;
+      const MAX_POLLS = 40;
 
       for (let i = 0; i < MAX_POLLS; i++) {
         await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
@@ -257,7 +236,6 @@ export function useSolanaDeposit() {
           }
         }
 
-        // Check if blockhash has expired
         const currentBlockHeight = await connection.getBlockHeight('confirmed');
         if (currentBlockHeight > lastValidBlockHeight) {
           throw new Error(
@@ -267,7 +245,6 @@ export function useSolanaDeposit() {
         }
       }
 
-      // All polls exhausted with no confirmation
       throw new Error(
         'Transaction was sent but could not be confirmed. ' +
         `Check signature ${signature} on Solana Explorer.`

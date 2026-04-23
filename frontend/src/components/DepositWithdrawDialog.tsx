@@ -66,16 +66,16 @@ export function DepositDialog({ open, onClose, userId, masterWallet, agentWallet
     resetTx();
   }, [tab, resetTx]);
 
-  // Auto-close on success after a brief delay (USDP only — SOL doesn't affect collateral balance)
+  // Auto-close on success after a brief delay (both USDP and SOL tabs).
   useEffect(() => {
-    if (txStatus === 'success' && tab === 'usdp') {
+    if (txStatus === 'success') {
       const t = setTimeout(() => {
         onSuccess?.();
         onClose();
       }, 1500);
       return () => clearTimeout(t);
     }
-  }, [txStatus, tab, onClose, onSuccess]);
+  }, [txStatus, onClose, onSuccess]);
 
   const handleCopyAgentWallet = useCallback(() => {
     if (!agentWallet) return;

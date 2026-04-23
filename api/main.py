@@ -74,6 +74,7 @@ def _pick_price(payload: Any) -> float | None:
             "mark",
             "mid",
             "oracle",
+            "p",  # Pacifica trade price
         ):
             price = _safe_float(payload.get(key))
             if price is not None:
@@ -150,13 +151,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async def _on_market(channel: str, data: Any) -> None:
             now = time.time()
 
-            # trades.<SYMBOL>
-            if channel.startswith("trades."):
-                symbol = channel.split(".", 1)[1].upper()
-                price = _pick_price(data)
-                if price is not None:
-                    comp.update_spot(symbol, price)
-                    last_exchange_update[symbol] = now
+            # Pacifica trades feed — channel is "trades", data is a list of
+            # trade dicts each tagged with "s" (symbol) and "p" (price).
+            if channel == "trades" or channel.startswith("trades."):
+                entries: list[dict[str, Any]] = []
+                if isinstance(data, list):
+                    entries = [x for x in data if isinstance(x, dict)]
+                elif isinstance(data, dict):
+                    entries = [data]
+                for item in entries:
+                    symbol = str(
+                        item.get("symbol") or item.get("s") or item.get("asset") or ""
+                    ).upper()
+                    if not symbol and channel.startswith("trades."):
+                        symbol = channel.split(".", 1)[1].upper()
+                    if not symbol:
+                        continue
+                    base_symbol = symbol.split("-")[0].split("/")[0]
+                    price = _pick_price(item)
+                    if price is not None:
+                        comp.update_spot(base_symbol, price)
+                        last_exchange_update[base_symbol] = now
                 return
 
             # prices (snapshot/update for multiple symbols)
@@ -454,16 +469,30 @@ def create_app() -> FastAPI:
 
     # Log Pydantic validation errors so we can see exactly what failed
     from fastapi.exceptions import RequestValidationError
+
+    def _format_validation_errors(errors: list[dict]) -> str:
+        parts: list[str] = []
+        for err in errors:
+            loc = ".".join(str(p) for p in err.get("loc", ()) if p != "body")
+            msg = err.get("msg", "invalid value")
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        return "; ".join(parts) if parts else "Validation error"
+
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(request: Request, exc: RequestValidationError):
         body = await request.body()
+        errors = exc.errors()
         logger.warning(
             "422 Validation Error on %s %s — body=%s errors=%s",
-            request.method, request.url.path, body.decode("utf-8", errors="replace")[:500], exc.errors(),
+            request.method, request.url.path, body.decode("utf-8", errors="replace")[:500], errors,
         )
         return JSONResponse(
             status_code=422,
-            content={"detail": exc.errors(), "body": body.decode("utf-8", errors="replace")[:500]},
+            content={
+                "detail": _format_validation_errors(errors),
+                "errors": errors,
+                "body": body.decode("utf-8", errors="replace")[:500],
+            },
         )
 
     # Global AuthError handler

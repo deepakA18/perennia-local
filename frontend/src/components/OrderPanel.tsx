@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import { toast } from 'sonner';
 import { X, Copy, Check } from 'lucide-react';
 import { Line, XAxis, YAxis, Tooltip, ReferenceLine, ResponsiveContainer, Area, AreaChart } from 'recharts';
@@ -88,6 +88,22 @@ async function fetchTrades(user: string, signal: AbortSignal): Promise<Trade[]> 
   }
 }
 
+interface OptionsConfig {
+  max_size_per_position: number;
+  max_positions_per_user: number;
+}
+
+let optionsConfigPromise: Promise<OptionsConfig> | null = null;
+function fetchOptionsConfig(): Promise<OptionsConfig> {
+  if (!optionsConfigPromise) {
+    optionsConfigPromise = fetchJSON<OptionsConfig>(`${API}/options/config`).catch((err) => {
+      optionsConfigPromise = null;
+      throw err;
+    });
+  }
+  return optionsConfigPromise;
+}
+
 function fmtTs(ts: number | null): string {
   if (!ts) return '--';
   return new Date(ts * 1000).toLocaleDateString('en-US', {
@@ -142,6 +158,15 @@ const OrderPanel = React.memo(function OrderPanel({
   const [infoTab, setInfoTab] = useState<InfoTab>('payoff');
   const [trades, setTrades] = useState<Trade[]>([]);
   const [tradesLoading, setTradesLoading] = useState(false);
+  const [optionsConfig, setOptionsConfig] = useState<OptionsConfig | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchOptionsConfig()
+      .then((cfg) => { if (!cancelled) setOptionsConfig(cfg); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   const natural = legs.reduce((s, l) => s + (l.action.startsWith('Sell') ? l.limitPrice : -l.limitPrice), 0);
   const primaryLeg = legs[0];
@@ -192,7 +217,13 @@ const OrderPanel = React.memo(function OrderPanel({
   const noLegs = !legs.length;
   // noGas: agent wallet known (not null) and has < 0.001 SOL — not enough to pay on-chain fees
   const noGas = agentSolBalance !== null && agentSolBalance !== undefined && agentSolBalance < 0.001;
-  const orderBlocked = noLegs || zeroSize || marginExceedsBalance || missingLimitPrice || missingStopPrice || noGas;
+  // Each leg submits an order with size = qty * leg.qty — cap qty so no leg exceeds the server-side position limit.
+  const maxLegMultiplier = legs.length ? Math.max(...legs.map(l => l.qty || 1)) : 1;
+  const maxQtyPerOrder = optionsConfig
+    ? optionsConfig.max_size_per_position / maxLegMultiplier
+    : null;
+  const exceedsPositionLimit = maxQtyPerOrder != null && qty > maxQtyPerOrder;
+  const orderBlocked = noLegs || zeroSize || marginExceedsBalance || missingLimitPrice || missingStopPrice || noGas || exceedsPositionLimit;
 
   /* ── Trade history fetch ── */
   const fetchTradesData = useCallback(() => {
@@ -535,8 +566,9 @@ const OrderPanel = React.memo(function OrderPanel({
                     </div>
                   )}
                   {dollarAmount > 0 && qty > 0 && (
-                    <div style={{ fontFamily: MONO, fontSize: 9, color: DIM, marginTop: 2, textAlign: 'right' }}>
+                    <div style={{ fontFamily: MONO, fontSize: 9, color: exceedsPositionLimit ? RED : DIM, marginTop: 2, textAlign: 'right' }}>
                       ≈ {qty} contract{qty !== 1 ? 's' : ''}
+                      {maxQtyPerOrder != null && ` / max ${maxQtyPerOrder}`}
                     </div>
                   )}
                 </>
@@ -568,6 +600,15 @@ const OrderPanel = React.memo(function OrderPanel({
               fontFamily: MONO, fontSize: 10, color: RED,
             }}>
               Insufficient balance — margin required ({fmtPrice(totalMargin!)}) exceeds deposited funds ({fmtPrice(balance!)}).
+            </div>
+          )}
+          {exceedsPositionLimit && maxQtyPerOrder != null && (
+            <div style={{
+              padding: '5px 8px', marginBottom: 4, borderRadius: 3,
+              background: 'rgba(255,23,68,0.1)', border: `1px solid rgba(255,23,68,0.3)`,
+              fontFamily: MONO, fontSize: 10, color: RED,
+            }}>
+              Position size {qty} exceeds per-position limit of {maxQtyPerOrder} contracts. Reduce the amount.
             </div>
           )}
           {missingLimitPrice && legs.length > 0 && (
