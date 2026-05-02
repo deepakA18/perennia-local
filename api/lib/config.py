@@ -13,10 +13,14 @@ from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings
 
 # Sentinel: when BUILDER_CODE is left unset (default), resolve it from
-# PACIFICA_API_URL — testnet uses "Pacifica" (Pacifica's own registered
-# testnet code), mainnet uses the value of BUILDER_CODE_MAINNET (your
-# registered mainnet code, kept out of source). User can override either
-# by setting BUILDER_CODE explicitly.
+# PACIFICA_API_URL.
+#   - testnet: returns "" (empty) — Pacifica testnet has no registered
+#     builder codes, so omitting the field from orders is the only way to
+#     avoid 400 rejections. Override via BUILDER_CODE_TESTNET if Pacifica
+#     ever registers a code on testnet for your account.
+#   - mainnet: returns BUILDER_CODE_MAINNET (your registered mainnet code,
+#     kept out of source).
+# User can override either by setting BUILDER_CODE explicitly in env.
 _BUILDER_CODE_AUTO = "<auto>"
 
 
@@ -38,11 +42,14 @@ class Settings(BaseSettings):
 
     # Pacifica signing
     PACIFICA_PRIVATE_KEY: str | None = Field(default=None)
-    # BUILDER_CODE auto-resolves based on PACIFICA_API_URL: "Pacifica" on
-    # testnet, BUILDER_CODE_MAINNET on mainnet. Set BUILDER_CODE explicitly
-    # to override either (use "" to disable builder code on orders entirely).
+    # BUILDER_CODE auto-resolves based on PACIFICA_API_URL:
+    #   - testnet: BUILDER_CODE_TESTNET (default empty — Pacifica testnet has
+    #     no registered codes, so omitting the field avoids 400 rejection).
+    #   - mainnet: BUILDER_CODE_MAINNET (default empty).
+    # Set BUILDER_CODE explicitly to override either.
     BUILDER_CODE: str = Field(default=_BUILDER_CODE_AUTO)
-    # Mainnet builder code, kept out of source. Set in .env (gitignored).
+    # Per-network builder codes, kept out of source. Set in .env (gitignored).
+    BUILDER_CODE_TESTNET: str = Field(default="")
     BUILDER_CODE_MAINNET: str = Field(default="")
 
     # Builder fee collection — 0.01% on every buy/sell
@@ -90,8 +97,7 @@ class Settings(BaseSettings):
         api_url = info.data.get("PACIFICA_API_URL", "")
         is_testnet = "test-api" in api_url
         if is_testnet:
-            return "Pacifica"
-        # Mainnet: pull from BUILDER_CODE_MAINNET (kept in .env, out of source).
+            return info.data.get("BUILDER_CODE_TESTNET", "") or ""
         return info.data.get("BUILDER_CODE_MAINNET", "") or ""
 
 

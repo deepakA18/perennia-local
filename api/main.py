@@ -120,8 +120,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # One-time startup: approve builder code + register fee recipient for the
     # PROTOCOL's own Pacifica account (all hedge orders use PACIFICA_PRIVATE_KEY).
-    if comp.exchange_client:
-        _builder_code = settings.BUILDER_CODE
+    # Skipped when no builder code is configured (e.g., testnet — Pacifica
+    # testnet has no registered codes; orders without builder_code work fine).
+    _builder_code = settings.BUILDER_CODE
+    if comp.exchange_client and _builder_code:
         _fee_rate     = settings.BUILDER_FEE_RATE
         _fee_address  = settings.BUILDER_FEE_ADDRESS
         try:
@@ -141,6 +143,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 logger.info("Builder fee recipient set: %s", _fee_address[:8])
             except Exception as _e:
                 logger.warning("Builder fee recipient registration failed (non-fatal): %s", _e)
+    elif comp.exchange_client:
+        logger.info("Builder code not configured for this network — skipping startup approval")
 
     tasks: list[asyncio.Task[Any]] = []
     last_exchange_update: dict[str, float] = {}
