@@ -22,6 +22,11 @@ from core.types import Greeks, OptionType
 _INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
 _SQRT_2 = math.sqrt(2.0)
 
+# Numerical guards (H2 fix). Inputs below these thresholds take a deterministic
+# branch instead of feeding _d1d2 (which divides by sigma*sqrt(T)).
+MIN_SIGMA = 1e-6
+MIN_T = 1e-12
+
 
 def _norm_pdf(x: float) -> float:
     return _INV_SQRT_2PI * math.exp(-0.5 * x * x)
@@ -52,15 +57,20 @@ def bs_price(
 ) -> float:
     """
     Black-Scholes European option price.
-    Returns intrinsic value when T <= 0.
+    Returns 0.0 for invalid inputs (S <= 0 or K <= 0).
+    Returns intrinsic when T < MIN_T.
+    Returns deterministic-payoff value when sigma < MIN_SIGMA.
     """
-    if T <= 0.0:
+    if S <= 0.0 or K <= 0.0:
+        return 0.0
+
+    if T < MIN_T:
         if option_type == OptionType.CALL:
             return max(S - K, 0.0)
         return max(K - S, 0.0)
 
-    if sigma <= 0.0:
-        # zero vol → deterministic payoff
+    if sigma < MIN_SIGMA:
+        # zero (or near-zero) vol → deterministic payoff
         df = math.exp(-r * T)
         if option_type == OptionType.CALL:
             return max(S - K * df, 0.0)
@@ -86,7 +96,9 @@ def bs_delta(
     S: float, K: float, T: float, sigma: float, r: float = 0.0,
     option_type: OptionType = OptionType.CALL,
 ) -> float:
-    if T <= 0.0 or sigma <= 0.0:
+    if S <= 0.0 or K <= 0.0:
+        return 0.0
+    if T < MIN_T or sigma < MIN_SIGMA:
         # zero vol/time → step function delta
         if option_type == OptionType.CALL:
             return 1.0 if S > K else (0.5 if S == K else 0.0)
@@ -102,7 +114,7 @@ def bs_gamma(
     S: float, K: float, T: float, sigma: float, r: float = 0.0,
 ) -> float:
     """Gamma is the same for calls and puts."""
-    if T <= 0.0 or sigma <= 0.0:
+    if S <= 0.0 or K <= 0.0 or T < MIN_T or sigma < MIN_SIGMA:
         return 0.0
     d1, _ = _d1d2(S, K, T, sigma, r)
     return _norm_pdf(d1) / (S * sigma * math.sqrt(T))
@@ -116,7 +128,7 @@ def bs_theta(
     Theta per HOUR (not per year).
     Negative for long options (time decay costs you).
     """
-    if T <= 0.0 or sigma <= 0.0:
+    if S <= 0.0 or K <= 0.0 or T < MIN_T or sigma < MIN_SIGMA:
         return 0.0
 
     d1, d2 = _d1d2(S, K, T, sigma, r)
@@ -141,7 +153,7 @@ def bs_vega(
     Vega: price change per 1% (0.01) change in vol.
     Same for calls and puts.
     """
-    if T <= 0.0 or sigma <= 0.0:
+    if S <= 0.0 or K <= 0.0 or T < MIN_T or sigma < MIN_SIGMA:
         return 0.0
     d1, _ = _d1d2(S, K, T, sigma, r)
     # standard vega is per unit vol, we return per 0.01 vol change
@@ -153,7 +165,7 @@ def bs_rho(
     option_type: OptionType = OptionType.CALL,
 ) -> float:
     """Rho: price change per 1% (0.01) change in rate."""
-    if T <= 0.0:
+    if S <= 0.0 or K <= 0.0 or T < MIN_T:
         return 0.0
     _, d2 = _d1d2(S, K, T, sigma, r)
     if option_type == OptionType.CALL:
@@ -166,7 +178,10 @@ def bs_greeks(
     option_type: OptionType = OptionType.CALL,
 ) -> Greeks:
     """Compute all Greeks in a single pass (shares d1/d2 computation)."""
-    if T <= 0.0 or sigma <= 0.0:
+    if S <= 0.0 or K <= 0.0:
+        return Greeks(delta=0.0, gamma=0.0, theta=0.0, vega=0.0, rho=0.0)
+
+    if T < MIN_T or sigma < MIN_SIGMA:
         return Greeks(
             delta=bs_delta(S, K, T, sigma, r, option_type),
             gamma=0.0,
@@ -272,7 +287,11 @@ def _iv_bisection(
     price: float, S: float, K: float, T: float, r: float,
     option_type: OptionType, tol: float,
 ) -> float | None:
-    lo, hi = 0.001, 10.0
+    """Bisection IV solver. Widened bounds + convergence check (H3 fix):
+    returns None if the final midpoint hasn't converged within tol*100,
+    instead of silently returning the boundary as a misleading "best effort".
+    """
+    lo, hi = 1e-4, 20.0  # widened from [0.001, 10.0]
     for _ in range(200):
         mid = (lo + hi) / 2.0
         bs_val = bs_price(S, K, T, mid, r, option_type)
@@ -282,4 +301,11 @@ def _iv_bisection(
             hi = mid
         else:
             lo = mid
-    return (lo + hi) / 2.0  # best effort
+
+    # Convergence check: if the final midpoint is still far from the target,
+    # bisection didn't actually converge — return None instead of a misleading value.
+    mid = (lo + hi) / 2.0
+    final_diff = abs(bs_price(S, K, T, mid, r, option_type) - price)
+    if final_diff > tol * 100.0:
+        return None
+    return mid

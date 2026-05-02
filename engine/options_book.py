@@ -22,6 +22,7 @@ import engine.state as state
 from core.everlasting import everlasting_price, everlasting_price_and_greeks
 from core.margin import compute_position_margin
 from core.types import DEFAULT_FUNDING_PERIOD, DEFAULT_RISK_FREE_RATE, OptionType
+from engine.accounting import cash_delta_close, cash_delta_open, realized_pnl_for_record
 from engine.state import AccountMarginState, StaleStateError
 
 logger = logging.getLogger(__name__)
@@ -63,11 +64,18 @@ class OptionsBook:
         return self.quote_engine.vol_surface.get_vol(strike, spot)
 
     def _current_margin_requirement(
-        self, *, is_long: bool, entry_mark: float, size: float,
+        self, *, is_long: bool, mark: float, size: float,
         strike: float, option_type: str, spot: float, sigma: float,
     ) -> float:
+        """Capital-tied margin for a position.
+
+        Long: current_mark × size — capital embedded in the position. Updates
+              as the mark moves (unlike the buggy pre-fix version which used
+              entry_mark and never re-marked).
+        Short: SPAN-derived initial margin (unchanged).
+        """
         if is_long:
-            return max(entry_mark * abs(size), 0.0)
+            return max(mark * abs(size), 0.0)
         return compute_position_margin(
             S=spot,
             K=strike,
@@ -124,12 +132,28 @@ class OptionsBook:
         )
         if not ok:
             if reason == "trading_halted":
-                raise TradeError("Trading halted: volatility spike circuit breaker active", reason, 409)
+                reasons = ", ".join(r.value for r in self.risk_engine.halt_reasons) or "unknown"
+                raise TradeError(f"Trading halted: {reasons}", reason, 409)
             if reason == "close_only_freeze":
                 raise TradeError("Account is in close-only freeze", reason, 409)
             if reason == "maintenance_breach":
                 raise TradeError("Account is under maintenance/liquidation restrictions", reason, 409)
             raise TradeError(reason, "validation_failed", 400)
+
+        # H6: Pre-emptive protocol-wide capacity check (OI / net delta).
+        # Was previously events-only in check_all() — now blocks new opens.
+        sign = 1.0 if is_long else -1.0
+        expected_delta = greeks.delta * size * sign
+        cap_ok, cap_reason = await self.risk_engine.check_capacity_for_new_position(
+            asset=asset, size=size, expected_delta=expected_delta,
+        )
+        if not cap_ok:
+            raise TradeError(f"Capacity breach: {cap_reason}", cap_reason, 409)
+
+        # Cash flow on open: long debits premium, short credits premium.
+        cash_delta = cash_delta_open(
+            is_long=is_long, entry_mark=entry_mark, size=size,
+        )
 
         # Create position atomically with account version check
         # Prevents concurrent opens from both passing margin validation
@@ -153,6 +177,7 @@ class OptionsBook:
                 "vega": greeks.vega,
             },
             account.version,
+            cash_delta=cash_delta,
         )
 
         logger.info(
@@ -268,7 +293,19 @@ class OptionsBook:
                 funding_share = max(raw_funding_share, fresh_pos.accumulated_funding)
 
             mark_pnl = sign * (exit_mark - fresh_pos.entry_mark) * size_to_close
-            realized_pnl = mark_pnl - funding_share
+            # cash_delta: actual cash that hits the user's balance (full sale
+            # proceeds minus funding owed). realized_pnl: the trader-visible
+            # P&L recorded for events/UI (= mark_pnl − funding). They differ
+            # by sign × entry × size, exactly offsetting the open-time debit.
+            cash_delta = cash_delta_close(
+                is_long=fresh_pos.is_long, exit_mark=exit_mark,
+                size_to_close=size_to_close, funding_share=funding_share,
+            )
+            realized_pnl = realized_pnl_for_record(
+                is_long=fresh_pos.is_long, exit_mark=exit_mark,
+                entry_mark=fresh_pos.entry_mark,
+                size_to_close=size_to_close, funding_share=funding_share,
+            )
             margin_before = fresh_pos.margin_locked
 
             if size_to_close >= current_size - 1e-10:
@@ -279,7 +316,7 @@ class OptionsBook:
                     fresh_pos.version,
                     fresh_pos.user,
                     fresh_account.version,
-                    realized_pnl,
+                    cash_delta,
                     total_realized,
                     liquidated,
                 )
@@ -299,7 +336,7 @@ class OptionsBook:
                 )
                 new_margin = self._current_margin_requirement(
                     is_long=fresh_pos.is_long,
-                    entry_mark=fresh_pos.entry_mark,
+                    mark=repriced,
                     size=remaining_size,
                     strike=fresh_pos.strike,
                     option_type=fresh_pos.option_type,
@@ -312,7 +349,7 @@ class OptionsBook:
                     fresh_pos.version,
                     fresh_pos.user,
                     fresh_account.version,
-                    realized_pnl,
+                    cash_delta,
                     {
                         "size": remaining_size,
                         "accumulated_funding": fresh_pos.accumulated_funding - funding_share,
@@ -393,7 +430,7 @@ class OptionsBook:
                     S=spot, K=pos.strike, sigma=sigma, r=self.r, f=self.f, option_type=otype,
                 )
                 new_margin = self._current_margin_requirement(
-                    is_long=pos.is_long, entry_mark=pos.entry_mark,
+                    is_long=pos.is_long, mark=price,
                     size=pos.size, strike=pos.strike, option_type=pos.option_type,
                     spot=spot, sigma=sigma,
                 )

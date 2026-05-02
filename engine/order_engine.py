@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from engine import state
@@ -25,10 +25,14 @@ EPSILON = 1e-8
 
 
 def _next_utc_midnight() -> datetime:
+    """Return the next UTC midnight after the current moment.
+    Uses timedelta so month-end days (31st), year-end (Dec 31), and leap years
+    all wrap correctly. The previous version used now.replace(day=now.day+1)
+    which raises ValueError on day=32.
+    """
     now = datetime.now(timezone.utc)
-    return datetime(now.year, now.month, now.day, tzinfo=timezone.utc).replace(
-        day=now.day + 1, hour=0, minute=0, second=0, microsecond=0,
-    )
+    today_midnight = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+    return today_midnight + timedelta(days=1)
 
 
 @dataclass
@@ -230,14 +234,22 @@ class OrderEngine:
         # Market order: fill immediately
         if input.order_type == "market":
             if self.risk_engine.is_halted:
-                return await self._reject_order(order.id, "Trading halted by volatility circuit breaker")
+                reasons = ", ".join(r.value for r in self.risk_engine.halt_reasons) or "unknown"
+                return await self._reject_order(order.id, f"Trading halted: {reasons}")
+            # H8: market orders must check hedge availability (was: skipped).
+            effective = await self._get_effective_price(
+                input.asset, input.is_long, input.size, live["quote"],
+            )
+            if not effective["hedge_estimate"]["available"]:
+                return await self._reject_order(order.id, "Hedge unavailable")
             try:
                 return await self._settle_fill(order.id, order, {
                     "spot": live["spot"],
                     "vol": live["vol"],
                     "quote": live["quote"],
-                    "execution_price": live["quote"].ask if input.is_long else live["quote"].bid,
+                    "execution_price": effective["execution_price"](),
                     "fill_size": input.size,
+                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"],
                 })
             except Exception as e:
                 return await self._reject_order(order.id, str(e))

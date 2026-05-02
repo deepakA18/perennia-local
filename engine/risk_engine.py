@@ -36,6 +36,11 @@ class RiskAlert(str, Enum):
     MARGIN_RESTORED = "margin_restored"
 
 
+class HaltReason(str, Enum):
+    VOL_SPIKE = "vol_spike"
+    STALE_DATA = "stale_data"
+
+
 @dataclass
 class RiskEvent:
     alert: RiskAlert
@@ -78,6 +83,7 @@ class RiskEngine:
         self.f = f
         self._risk_events: list[RiskEvent] = []
         self._vol_halt_until: float = 0.0
+        self._stale_data_halt_until: float = 0.0
         self._last_ewma_vol: float = 0.60
 
     def _make_event(
@@ -168,18 +174,22 @@ class RiskEngine:
             if order_margin_reserved > 0 and equity < order_margin_reserved:
                 next_state = AccountMarginState.CLOSE_ONLY
 
-            await state.update_account_state(user, {
-                "equity": equity,
-                "initial_margin_required": order_margin_reserved,
-                "maintenance_margin_required": maintenance_required,
-                "liquidation_threshold": liquidation_required,
-                "margin_call_at": None if next_state == AccountMarginState.NORMAL else (account.margin_call_at or time.time()),
-                "deficit": deficit,
-                "pending_liquidation": False,
-                "pending_liquidation_reason": None,
-                "liquidation_in_progress": False,
-                "margin_state": next_state,
-            })
+            try:
+                await state.update_account_state_with_version(user, account.version, {
+                    "equity": equity,
+                    "initial_margin_required": order_margin_reserved,
+                    "maintenance_margin_required": maintenance_required,
+                    "liquidation_threshold": liquidation_required,
+                    "margin_call_at": None if next_state == AccountMarginState.NORMAL else (account.margin_call_at or time.time()),
+                    "deficit": deficit,
+                    "pending_liquidation": False,
+                    "pending_liquidation_reason": None,
+                    "liquidation_in_progress": False,
+                    "margin_state": next_state,
+                })
+            except state.StaleStateError:
+                logger.warning("refresh_account_state: stale version for %s; skipping", user)
+                return events
 
             if previous_state != next_state and next_state == AccountMarginState.NORMAL:
                 events.append(
@@ -243,17 +253,21 @@ class RiskEngine:
         else:
             margin_call_at = account.margin_call_at
 
-        await state.update_account_state(user, {
-            "equity": equity,
-            "initial_margin_required": initial_required,
-            "maintenance_margin_required": maintenance_required,
-            "liquidation_threshold": liquidation_required,
-            "deficit": deficit,
-            "margin_state": new_state,
-            "pending_liquidation": pending_liq,
-            "pending_liquidation_reason": pending_reason,
-            "margin_call_at": margin_call_at,
-        })
+        try:
+            await state.update_account_state_with_version(user, account.version, {
+                "equity": equity,
+                "initial_margin_required": initial_required,
+                "maintenance_margin_required": maintenance_required,
+                "liquidation_threshold": liquidation_required,
+                "deficit": deficit,
+                "margin_state": new_state,
+                "pending_liquidation": pending_liq,
+                "pending_liquidation_reason": pending_reason,
+                "margin_call_at": margin_call_at,
+            })
+        except state.StaleStateError:
+            logger.warning("refresh_account_state: stale version for %s; skipping", user)
+            return events
 
         if new_state == previous_state:
             return events
@@ -373,7 +387,24 @@ class RiskEngine:
 
     @property
     def is_halted(self) -> bool:
-        return time.time() < self._vol_halt_until
+        return time.time() < max(self._vol_halt_until, self._stale_data_halt_until)
+
+    @property
+    def halt_reasons(self) -> list[HaltReason]:
+        now = time.time()
+        reasons: list[HaltReason] = []
+        if now < self._vol_halt_until:
+            reasons.append(HaltReason.VOL_SPIKE)
+        if now < self._stale_data_halt_until:
+            reasons.append(HaltReason.STALE_DATA)
+        return reasons
+
+    def arm_stale_data_halt(self, *, cooldown: float) -> None:
+        """Re-arm the stale-data halt deadline. Called by the watcher loop each
+        tick where any asset is observed stale. The deadline expires `cooldown`
+        seconds after the last call — so a fresh tick (no call) lets it lapse.
+        """
+        self._stale_data_halt_until = time.time() + cooldown
 
     async def validate_new_position(
         self,
@@ -419,17 +450,50 @@ class RiskEngine:
 
         return True, "ok"
 
+    async def check_capacity_for_new_position(
+        self, *, asset: str, size: float, expected_delta: float,
+    ) -> tuple[bool, str]:
+        """Reject if the new position would push protocol-wide OI or net delta
+        past the configured limits. Pre-emptive (was: events-only after-the-fact).
+
+        Returns (True, "ok") or (False, reason) where reason is "oi_breach" or
+        "delta_breach". Caller maps these to a user-visible TradeError.
+        """
+        all_positions = await state.get_open_positions()
+        new_total_oi = sum(p.size for p in all_positions) + abs(size)
+        if new_total_oi > self.config.max_total_oi:
+            return False, "oi_breach"
+
+        current_net_delta = await state.net_delta(asset)
+        new_net_delta = current_net_delta + expected_delta
+        if abs(new_net_delta) > self.config.max_portfolio_delta:
+            return False, "delta_breach"
+
+        return True, "ok"
+
     async def set_liquidation_in_progress(self, user: str, in_progress: bool) -> None:
-        await state.update_account_state(user, {"liquidation_in_progress": in_progress})
+        async def _do_update():
+            account = await state.get_account(user)
+            if not account:
+                return
+            await state.update_account_state_with_version(
+                user, account.version, {"liquidation_in_progress": in_progress},
+            )
+        await state.with_optimistic_retry(_do_update)
 
     async def mark_account_liquidated(self, user: str, remaining_deficit: float = 0.0) -> None:
-        await state.update_account_state(user, {
-            "margin_state": AccountMarginState.LIQUIDATED,
-            "pending_liquidation": False,
-            "pending_liquidation_reason": None,
-            "liquidation_in_progress": False,
-            "deficit": max(0.0, remaining_deficit),
-        })
+        async def _do_update():
+            account = await state.get_account(user)
+            if not account:
+                return
+            await state.update_account_state_with_version(user, account.version, {
+                "margin_state": AccountMarginState.LIQUIDATED,
+                "pending_liquidation": False,
+                "pending_liquidation_reason": None,
+                "liquidation_in_progress": False,
+                "deficit": max(0.0, remaining_deficit),
+            })
+        await state.with_optimistic_retry(_do_update)
         await state.record_account_event(
             user=user,
             event_type="full_liquidation",
@@ -450,7 +514,11 @@ class RiskEngine:
             "total_margin_locked": total_margin,
             "order_margin_reserved": order_margin_reserved,
             "is_halted": self.is_halted,
-            "halt_remaining_seconds": max(0.0, self._vol_halt_until - time.time()),
+            "halt_reasons": [r.value for r in self.halt_reasons],
+            "halt_remaining_seconds": max(
+                0.0,
+                max(self._vol_halt_until, self._stale_data_halt_until) - time.time(),
+            ),
             "recent_risk_events": len(self._risk_events),
             "insurance_fund_balance": round(insurance_balance, 6),
         }

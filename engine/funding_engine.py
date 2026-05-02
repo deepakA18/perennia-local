@@ -15,6 +15,8 @@ All state access uses async engine.state module functions.
 from __future__ import annotations
 
 import logging
+import os
+import random
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -32,6 +34,19 @@ from engine.state import StaleStateError
 logger = logging.getLogger(__name__)
 
 
+def _settlement_jitter_max() -> float:
+    """Read FUNDING_SETTLEMENT_JITTER_SEC env var. Default 60s."""
+    try:
+        return max(0.0, float(os.environ.get("FUNDING_SETTLEMENT_JITTER_SEC", "60")))
+    except ValueError:
+        return 60.0
+
+
+# H9 idempotency: skip settlement if last_funding_ts is within this window.
+# Half of the funding period — protects against re-settlement after restart.
+IDEMPOTENCY_WINDOW_SECONDS = 1800.0
+
+
 class FundingEngine:
     """Hourly funding settlement for everlasting options."""
 
@@ -45,6 +60,8 @@ class FundingEngine:
         self.f = f
         self.mark_stale_after_seconds = mark_stale_after_seconds
         self._last_settlement_ts: float = 0.0
+        # H10: jitter randomized when _last_settlement_ts is set.
+        self._next_settlement_jitter: float = 0.0
 
     async def record_mark(
         self,
@@ -86,6 +103,8 @@ class FundingEngine:
 
         if not open_positions or events:
             self._last_settlement_ts = now
+            jitter_max = _settlement_jitter_max()
+            self._next_settlement_jitter = random.uniform(-jitter_max, jitter_max)
 
         if events:
             total_payment = sum(e["payment"] for e in events)
@@ -103,6 +122,19 @@ class FundingEngine:
         spot_prices: dict[str, float],
         now: float,
     ) -> dict[str, Any] | None:
+        # H9 idempotency: skip if this position was settled within the window.
+        # Protects against re-settlement after process restart (in-memory
+        # _last_settlement_ts=0 would otherwise trigger immediate re-run) and
+        # against in-process retries.
+        if pos.last_funding_ts is not None:
+            last_ts = (
+                pos.last_funding_ts.timestamp()
+                if hasattr(pos.last_funding_ts, "timestamp")
+                else float(pos.last_funding_ts)
+            )
+            if now - last_ts < IDEMPOTENCY_WINDOW_SECONDS:
+                return None
+
         spot = spot_prices.get(pos.asset)
         if spot is None or spot <= 0:
             return None
@@ -137,27 +169,29 @@ class FundingEngine:
         if not fresh_pos or fresh_pos.status != "open":
             return None  # position closed since loop started -- skip
 
-        # Bug B fix: version-checked update + funding event in one try block
-        # If the version check passes, the position was open -- event is valid
+        # H9: atomic position update + event insert in a single transaction.
+        # Prevents the previous "credit position, crash before event log,
+        # restart triggers re-settlement → double-charge" failure mode.
         try:
-            await state.update_position_with_version(fresh_pos.id, fresh_pos.version, {
-                "accumulated_funding": fresh_pos.accumulated_funding + payment,
-                "last_funding_ts": datetime.now(timezone.utc),
-            })
-
-            # Event write only after successful version-checked update
-            event = await state.add_funding_event({
-                "position_id": pos.id,
-                "asset": pos.asset,
-                "strike": pos.strike,
-                "option_type": pos.option_type,
-                "mark_twap": round(mark_twap, 4),
-                "spot_at_settlement": spot,
-                "payoff": round(payoff, 4),
-                "funding_rate": round(rate, 6),
-                "payment": round(payment, 4),
-            })
-            event_id = event.id
+            event_id = await state.settle_funding_atomic(
+                position_id=fresh_pos.id,
+                expected_version=fresh_pos.version,
+                position_update={
+                    "accumulated_funding": fresh_pos.accumulated_funding + payment,
+                    "last_funding_ts": datetime.now(timezone.utc),
+                },
+                event_data={
+                    "position_id": pos.id,
+                    "asset": pos.asset,
+                    "strike": pos.strike,
+                    "option_type": pos.option_type,
+                    "mark_twap": round(mark_twap, 4),
+                    "spot_at_settlement": spot,
+                    "payoff": round(payoff, 4),
+                    "funding_rate": round(rate, 6),
+                    "payment": round(payment, 4),
+                },
+            )
         except StaleStateError:
             logger.warning("Funding skipped for %s: concurrent modification", pos.id)
             return None
@@ -208,10 +242,11 @@ class FundingEngine:
         if self._last_settlement_ts == 0:
             return 0.0
         elapsed = time.time() - self._last_settlement_ts
-        return max(0.0, 3600.0 - elapsed)
+        target = 3600.0 + self._next_settlement_jitter
+        return max(0.0, target - elapsed)
 
     @property
     def next_settlement_ts(self) -> float:
         if self._last_settlement_ts == 0:
             return time.time()
-        return self._last_settlement_ts + 3600.0
+        return self._last_settlement_ts + 3600.0 + self._next_settlement_jitter

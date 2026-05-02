@@ -115,15 +115,28 @@ async def create_position(data: dict[str, Any]) -> OptionPosition:
         return pos
 
 
-async def create_position_atomic(data: dict[str, Any], account_version: int) -> OptionPosition:
-    """Create position with account version check (Bug #15 fix)."""
+async def create_position_atomic(
+    data: dict[str, Any],
+    account_version: int,
+    cash_delta: float = 0.0,
+) -> OptionPosition:
+    """Create position with account version check. Apply cash_delta to account
+    in the same transaction (negative = debit, positive = credit).
+
+    cash_delta defaults to 0.0 to preserve back-compat for any caller that
+    doesn't yet pass it; the production caller in options_book.py will be
+    updated in Task 3 to pass the correct value.
+    """
     async with await _get_session() as session:
         async with session.begin():
-            # Version-check account
+            # Version-checked account update + cash mutation in one statement
             result = await session.execute(
                 update(AccountState)
                 .where(AccountState.user == data["user"], AccountState.version == account_version)
-                .values(version=AccountState.version + 1)
+                .values(
+                    cash_balance=AccountState.cash_balance + cash_delta,
+                    version=AccountState.version + 1,
+                )
             )
             if result.rowcount == 0:
                 raise StaleStateError("AccountState", data["user"])
@@ -185,11 +198,21 @@ async def close_position_atomic_full(
     expected_version: int,
     user: str,
     account_version: int,
-    realized_pnl: float,
+    cash_delta: float,
     total_realized_pnl: float,
     liquidated: bool,
 ) -> None:
-    """Atomically close position and credit cash in a single transaction."""
+    """Atomically close position and apply cash_delta in a single transaction.
+
+    cash_delta = sign × exit_mark × size − funding_share  (the cash that hits
+    the user's balance — full sale proceeds for long, full buyback cost for
+    short, less funding owed).
+
+    total_realized_pnl is the P&L number recorded on the position.realized_pnl
+    column for events/UI/PnL reporting (= sign × (exit − entry) × size − funding).
+    These two numbers differ by sign × entry × size, which exactly offsets the
+    open-time cash debit/credit.
+    """
     async with await _get_session() as session:
         async with session.begin():
             # Version-checked position close
@@ -210,12 +233,12 @@ async def close_position_atomic_full(
             if result.rowcount == 0:
                 raise StaleStateError("OptionPosition", position_id)
 
-            # Version-checked cash credit
+            # Version-checked cash credit using the new cash_delta semantic
             acc_result = await session.execute(
                 update(AccountState)
                 .where(AccountState.user == user, AccountState.version == account_version)
                 .values(
-                    cash_balance=AccountState.cash_balance + realized_pnl,
+                    cash_balance=AccountState.cash_balance + cash_delta,
                     version=AccountState.version + 1,
                 )
             )
@@ -228,10 +251,16 @@ async def partial_close_position_atomic(
     expected_version: int,
     user: str,
     account_version: int,
-    realized_pnl: float,
+    cash_delta: float,
     position_update: dict[str, Any],
 ) -> None:
-    """Atomically update position and credit cash for partial close."""
+    """Atomically update position and apply cash_delta for partial close.
+
+    cash_delta semantics: sign × exit_mark × size_closed − funding_share.
+    The position_update dict still records the new size, accumulated_funding,
+    realized_pnl (cumulative on the position), current_spot, current_mark,
+    margin_locked.
+    """
     async with await _get_session() as session:
         async with session.begin():
             result = await session.execute(
@@ -250,7 +279,7 @@ async def partial_close_position_atomic(
                 update(AccountState)
                 .where(AccountState.user == user, AccountState.version == account_version)
                 .values(
-                    cash_balance=AccountState.cash_balance + realized_pnl,
+                    cash_balance=AccountState.cash_balance + cash_delta,
                     version=AccountState.version + 1,
                 )
             )
@@ -424,18 +453,44 @@ async def update_account_state(user: str, data: dict[str, Any]) -> AccountState:
         return account
 
 
+async def update_account_state_with_version(
+    user: str, expected_version: int, data: dict[str, Any],
+) -> None:
+    """Version-checked account update. Raises StaleStateError on mismatch.
+
+    Caller wraps in with_optimistic_retry if retry-on-stale is desired.
+    """
+    async with await _get_session() as session:
+        result = await session.execute(
+            update(AccountState)
+            .where(AccountState.user == user, AccountState.version == expected_version)
+            .values(**data, version=AccountState.version + 1)
+        )
+        await session.commit()
+        if result.rowcount == 0:
+            raise StaleStateError("AccountState", user)
+
+
 async def account_equity(user: str) -> float:
+    """Total equity = cash_balance + Σ sign × current_mark × size − Σ accumulated_funding.
+
+    After the bug-#2 fix, entry premium is debited/credited at open (in cash_balance),
+    so the position-value contribution to equity is the signed mark value, not the
+    mark-to-market gain.
+    """
+    from engine.accounting import position_value_signed
+
     account = await get_account(user)
     if not account:
         return 0.0
     positions = await get_open_positions(user=user)
-    open_pnl = 0.0
+    open_contribution = 0.0
     for pos in positions:
-        sign = 1.0 if pos.is_long else -1.0
-        unrealized = sign * (pos.current_mark - pos.entry_mark) * pos.size
-        net_pnl = unrealized - pos.accumulated_funding
-        open_pnl += net_pnl
-    return account.cash_balance + open_pnl
+        value = position_value_signed(
+            is_long=pos.is_long, current_mark=pos.current_mark, size=pos.size,
+        )
+        open_contribution += value - pos.accumulated_funding
+    return account.cash_balance + open_contribution
 
 
 async def apply_realized_pnl(user: str, amount: float) -> float:
@@ -625,6 +680,38 @@ async def add_funding_event(data: dict[str, Any]) -> FundingEvent:
         await session.commit()
         await session.refresh(event)
         return event
+
+
+async def settle_funding_atomic(
+    *,
+    position_id: str,
+    expected_version: int,
+    position_update: dict[str, Any],
+    event_data: dict[str, Any],
+) -> str:
+    """Atomically apply funding update + event log in a single transaction.
+
+    Position version-checked update + funding event insert. Rolls back if
+    either fails. Returns the new event's id.
+    """
+    async with await _get_session() as session:
+        async with session.begin():
+            result = await session.execute(
+                update(OptionPosition)
+                .where(
+                    OptionPosition.id == position_id,
+                    OptionPosition.version == expected_version,
+                    OptionPosition.status == PositionStatus.OPEN,
+                )
+                .values(**position_update, version=OptionPosition.version + 1)
+            )
+            if result.rowcount == 0:
+                raise StaleStateError("OptionPosition", position_id)
+
+            event = FundingEvent(**event_data)
+            session.add(event)
+        await session.refresh(event)
+        return event.id
 
 
 async def get_funding_history(position_id: str | None = None) -> list[FundingEvent]:

@@ -19,12 +19,28 @@ All inputs are numpy-free (pure Python) to keep core/ dependency-free.
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 import time
 from dataclasses import dataclass, field
-from statistics import median
 
 from core.types import VolPoint
+
+logger = logging.getLogger(__name__)
+
+
+def _max_ratio_from_env(default: float = 2.0) -> float:
+    """Read VOL_SOURCE_MAX_RATIO env var with a safe fallback.
+
+    Clamps to [1.0, 10.0]: <1 would collapse the band below internal (nonsensical),
+    >10 would defeat the purpose of bounding external's influence.
+    """
+    try:
+        value = float(os.environ.get("VOL_SOURCE_MAX_RATIO", str(default)))
+    except ValueError:
+        return default
+    return max(1.0, min(value, 10.0))
 
 
 @dataclass
@@ -110,6 +126,26 @@ class EWMAVol:
         return self._n_samples >= self.min_samples
 
 
+def _blend_vol(*, internal: float, external: float, max_ratio: float) -> float:
+    """Winsorize external to a sanity band relative to internal, then 50/50 blend.
+
+    With max_ratio=k:
+      external ∈ [internal/k, internal*k]  → blend uses external as-is.
+      external > internal*k  → external clamped to internal*k before blend.
+      external < internal/k  → external clamped to internal/k before blend.
+
+    Worst-case blend ∈ [internal·(1+1/k)/2, internal·(1+k)/2] regardless of
+    how corrupted external is. Replaces a fake-median that always equaled the
+    arithmetic mean of two values (no outlier rejection).
+    """
+    if internal <= 0.0:
+        return max(external, 0.0)
+    lo = internal / max_ratio
+    hi = internal * max_ratio
+    external_clamped = min(max(external, lo), hi)
+    return 0.5 * internal + 0.5 * external_clamped
+
+
 @dataclass
 class VolSurface:
     """
@@ -130,6 +166,11 @@ class VolSurface:
     # Risk premium: internal_implied = realized × (1 + premium), floored.
     vol_risk_premium: float = 0.08
     vol_floor: float = 0.40
+
+    # Max ratio between internal and external before clamping (winsorize-style
+    # outlier mitigation). Configurable via VOL_SOURCE_MAX_RATIO env var.
+    # Bounds external's worst-case influence on the blended Mark IV.
+    max_ratio: float = field(default_factory=_max_ratio_from_env)
 
     # Structural skew: OTM puts carry a crash premium in crypto.
     structural_skew: float = -0.50
@@ -234,14 +275,14 @@ class VolSurface:
 
     def get_vol(self, strike: float, spot: float) -> float:
         """
-        Get Mark IV for a given strike — Paradex-style median blend.
+        Get Mark IV for a given strike — winsorize-clamp + 50/50 blend.
 
         When external data is available:
-            Mark Variance = median(internal², external², mid²)
-            Mark IV = sqrt(Mark Variance)
+            external_clamped = clip(external, internal/k, internal*k)
+            mark_iv          = 0.5 × internal + 0.5 × external_clamped
 
-        When external is stale/unavailable:
-            Falls back to internal IV only.
+        When clamping bites, log a warning so operators see source divergence.
+        When external is stale/unavailable, fall back to internal-only.
         """
         internal = self._internal_iv(strike, spot)
         external = self._get_external_iv(strike, spot)
@@ -249,9 +290,19 @@ class VolSurface:
         if external is None:
             return internal
 
-        # Paradex-style: median of (internal, external, mid)
-        mid = (internal + external) / 2.0
-        mark_iv = median([internal, external, mid])
+        mark_iv = _blend_vol(
+            internal=internal, external=external, max_ratio=self.max_ratio,
+        )
+
+        # Visibility: warn when external was outside the sanity band.
+        if internal > 0.0:
+            ratio = external / internal
+            if ratio > self.max_ratio or ratio < 1.0 / self.max_ratio:
+                logger.warning(
+                    "Vol source divergence at K=%.2f spot=%.2f: "
+                    "internal=%.4f external=%.4f ratio=%.2f (clamped at max_ratio=%.2f)",
+                    strike, spot, internal, external, ratio, self.max_ratio,
+                )
 
         return max(0.10, min(1.5, mark_iv))
 

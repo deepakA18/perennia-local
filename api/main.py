@@ -10,9 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import os
-import random
 import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
@@ -210,7 +208,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     if comp.enable_background_tasks:
         tasks.append(asyncio.create_task(_rest_price_poll_loop(comp, last_exchange_update)))
-        tasks.append(asyncio.create_task(_price_sim_loop(comp, last_exchange_update)))
+        tasks.append(asyncio.create_task(_stale_price_watcher_loop(comp, last_exchange_update)))
         tasks.append(asyncio.create_task(_funding_loop(comp)))
         tasks.append(asyncio.create_task(_hedge_loop(comp)))
         tasks.append(asyncio.create_task(_risk_loop(comp)))
@@ -242,8 +240,9 @@ async def _rest_price_poll_loop(comp: Components, last_exchange_update: dict[str
     """Periodic Pacifica REST /info/prices poll — robust backup for the WS feed.
 
     The WS feed is the primary price source, but if it disconnects silently the
-    simulator takes over and drifts. This loop keeps the spot cache honest by
-    pulling fresh prices on a fixed cadence regardless of WS state.
+    cache goes stale and the stale-price watcher arms a halt. This loop keeps
+    the spot cache honest by pulling fresh prices on a fixed cadence regardless
+    of WS state, ideally clearing the halt before it triggers.
     """
     api_url = comp.data_api_url or os.environ.get("PACIFICA_DATA_API_URL", DATA_REST_URL)
     try:
@@ -278,33 +277,74 @@ async def _rest_price_poll_loop(comp: Components, last_exchange_update: dict[str
         await asyncio.sleep(interval)
 
 
-async def _price_sim_loop(comp: Components, last_exchange_update: dict[str, float]) -> None:
-    """GBM price simulator — fallback when Pacifica feed is stale."""
-    current = comp.get_spot_prices()
-    ASSETS = {
-        "BTC": {"price": current.get("BTC", 84000.0), "vol": 0.0008},
-        "ETH": {"price": current.get("ETH", 1600.0),  "vol": 0.0012},
-        "SOL": {"price": current.get("SOL", 130.0),    "vol": 0.0018},
-        "HYPE": {"price": current.get("HYPE", 15.0),   "vol": 0.0025},
-    }
-    # Only simulate after 60s without exchange data — avoid overriding real prices
-    STALE_THRESHOLD = 60.0
+def _detect_stale_assets(
+    last_exchange_update: dict[str, float],
+    now: float,
+    threshold: float,
+) -> list[str]:
+    """Return symbols whose last update is older than `threshold` seconds.
 
+    Pure function — used by the stale-price watcher loop. Boundary is strict:
+    elapsed exactly == threshold is NOT stale.
+    """
+    return [
+        sym for sym, last in last_exchange_update.items()
+        if now - last > threshold
+    ]
+
+
+async def _stale_price_watcher_loop(
+    comp: Components,
+    last_exchange_update: dict[str, float],
+) -> None:
+    """Detect stale price feed and trigger STALE_DATA halt.
+
+    Replaces the pre-mainnet GBM simulator that used to write random-walk
+    fake prices into the spot cache when the exchange went silent. When any
+    tracked asset's last update is older than the threshold, this loop
+    re-arms RiskEngine's stale-data halt; the halt auto-clears `cooldown`
+    seconds after the last re-arm (debounces feed flapping).
+    """
+    try:
+        threshold = float(os.environ.get("STALE_PRICE_THRESHOLD_SEC", "60"))
+    except ValueError:
+        threshold = 60.0
+    try:
+        cooldown = float(os.environ.get("STALE_PRICE_HALT_COOLDOWN_SEC", "5"))
+    except ValueError:
+        cooldown = 5.0
+    interval = 5.0  # check cadence — same as the deleted simulator
+
+    if comp.risk_engine is None:
+        logger.warning("Stale-price watcher disabled: risk_engine is None")
+        return
+
+    was_stale = False
     while True:
-        now = time.time()
-        spots = comp.get_spot_prices()
-        for symbol, cfg in ASSETS.items():
-            last_upd = last_exchange_update.get(symbol, 0)
-            if now - last_upd < STALE_THRESHOLD:
-                # Exchange is live — sync sim price to real price
-                cfg["price"] = spots.get(symbol, cfg["price"])
+        try:
+            now = time.time()
+            # Snapshot first — last_exchange_update is mutated by WS/REST loops.
+            updates_snapshot = dict(last_exchange_update)
+            stale_assets = _detect_stale_assets(updates_snapshot, now, threshold)
+
+            if stale_assets:
+                comp.risk_engine.arm_stale_data_halt(cooldown=cooldown)
+                if not was_stale:
+                    logger.error(
+                        "STALE_DATA halt triggered: assets=%s threshold=%.1fs",
+                        stale_assets, threshold,
+                    )
+                was_stale = True
             else:
-                # Exchange stale — simulate with zero drift (mean-reverting noise only)
-                z = random.gauss(0, 1)
-                new_price = cfg["price"] * math.exp(cfg["vol"] * z)
-                cfg["price"] = new_price
-                comp.update_spot(symbol, round(new_price, 2))
-        await asyncio.sleep(5.0)
+                if was_stale:
+                    logger.info(
+                        "Stale data cleared; STALE_DATA halt will lift within %.1fs",
+                        cooldown,
+                    )
+                was_stale = False
+        except Exception as exc:
+            report_error(exc, component="stale-price-watcher", operation="check")
+        await asyncio.sleep(interval)
 
 
 async def _funding_loop(comp: Components) -> None:
@@ -315,6 +355,10 @@ async def _funding_loop(comp: Components) -> None:
         wait = comp.funding_engine.seconds_until_next_settlement
         if wait > 0:
             await asyncio.sleep(min(wait, 60.0))
+            continue
+        if comp.risk_engine is not None and comp.risk_engine.is_halted:
+            # Defer settlement: stale or volatile data corrupts TWAP-based rate.
+            await asyncio.sleep(60.0)
             continue
         try:
             spot_prices = comp.get_spot_prices()
@@ -330,7 +374,7 @@ async def _hedge_loop(comp: Components) -> None:
     """Continuous delta hedge monitoring (every 5s)."""
     while True:
         try:
-            if comp.hedge_engine is None:
+            if comp.hedge_engine is None or comp.risk_engine is None or comp.risk_engine.is_halted:
                 await asyncio.sleep(5.0)
                 continue
             assets = await state.get_open_position_assets()
@@ -347,6 +391,12 @@ async def _risk_loop(comp: Components) -> None:
         return
     while True:
         try:
+            if comp.risk_engine.is_halted:
+                # Skip mark/risk computation while halted (stale data or vol spike).
+                # Liquidations defer until halt clears.
+                await asyncio.sleep(5.0)
+                continue
+
             spot_prices = comp.get_spot_prices()
             if not spot_prices:
                 await asyncio.sleep(5.0)

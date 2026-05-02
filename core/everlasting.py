@@ -2,7 +2,7 @@
 Everlasting Options pricing engine.
 
 Implements Paradigm's funding-rate model adapted for Pacifica's CLOB:
-  V_everlasting = Σ_{n=0}^{N} (1/2)^{n+1} · V_BS(S, K, σ, r, T=n·f)
+  V_everlasting = Σ_{n=1}^{N} (1/2)^n · V_BS(S, K, σ, r, T = n·f)
 
 Where f = funding period (1 hour = 1/8760 years on Pacifica).
 
@@ -17,6 +17,8 @@ Greeks are weighted sums of BS greeks with the same geometric weights.
 from __future__ import annotations
 
 import math
+import os
+from collections.abc import Iterator
 
 from core.black_scholes import (
     bs_greeks,
@@ -33,6 +35,17 @@ from core.types import (
 )
 
 
+def _terms(f: float, n_terms: int) -> Iterator[tuple[float, float]]:
+    """
+    Yield (weight, T) pairs for the Paradigm everlasting series:
+        P_∞ = Σ_{n=1}^{N} (1/2)^n · BS(T = n·f)
+    n iterates 1..n_terms. T is always strictly positive — the buggy
+    `T=0 ⇒ intrinsic-only` term is structurally absent from this series.
+    """
+    for n in range(1, n_terms + 1):
+        yield 0.5 ** n, n * f
+
+
 def everlasting_price(
     S: float,
     K: float,
@@ -46,14 +59,12 @@ def everlasting_price(
     Fair value of an everlasting option.
 
     The geometric series converges fast — 50 terms is more than sufficient
-    for hourly funding. Weight at n=50 is (1/2)^51 ≈ 4.4e-16.
+    for hourly funding. Weight at n=50 is (1/2)^50 ≈ 8.9e-16.
     """
-    value = 0.0
-    for n in range(n_terms):
-        weight = 0.5 ** (n + 1)
-        T = n * f
-        value += weight * bs_price(S, K, T, sigma, r, option_type)
-    return value
+    return sum(
+        w * bs_price(S, K, T, sigma, r, option_type)
+        for w, T in _terms(f, n_terms)
+    )
 
 
 def everlasting_greeks(
@@ -68,24 +79,33 @@ def everlasting_greeks(
     """
     Greeks of an everlasting option as weighted sums of BS greeks.
 
-    Γ_everlasting = Σ (1/2)^{n+1} · Γ_BS(T=nf)
+    Γ_everlasting = Σ_{n=1}^{N} (1/2)^n · Γ_BS(T = n·f)
 
     Key property: gamma is approximately constant over time
     (no expiry → no gamma acceleration → no pin risk).
     """
-    agg = Greeks.zero()
-    for n in range(n_terms):
-        weight = 0.5 ** (n + 1)
-        T = n * f
+    delta = gamma = theta = vega = rho = 0.0
+    for w, T in _terms(f, n_terms):
         g = bs_greeks(S, K, T, sigma, r, option_type)
-        agg = Greeks(
-            delta=agg.delta + weight * g.delta,
-            gamma=agg.gamma + weight * g.gamma,
-            theta=agg.theta + weight * g.theta,
-            vega=agg.vega + weight * g.vega,
-            rho=agg.rho + weight * g.rho,
-        )
-    return agg
+        delta += w * g.delta
+        gamma += w * g.gamma
+        theta += w * g.theta
+        vega += w * g.vega
+        rho += w * g.rho
+    return Greeks(delta=delta, gamma=gamma, theta=theta, vega=vega, rho=rho)
+
+
+def _max_funding_rate_per_hour() -> float:
+    """Read MAX_FUNDING_RATE_BPS_PER_HOUR env var. Default 50 bps (0.5% of K/hour).
+
+    Returns the per-strike rate cap as a fraction (e.g., 0.005 for 50 bps).
+    Caps the absolute hourly funding payment at this fraction × strike.
+    """
+    try:
+        bps = float(os.environ.get("MAX_FUNDING_RATE_BPS_PER_HOUR", "50"))
+    except ValueError:
+        bps = 50.0
+    return max(0.0, bps) / 10_000.0
 
 
 def funding_rate(
@@ -95,15 +115,18 @@ def funding_rate(
     option_type: OptionType = OptionType.CALL,
 ) -> float:
     """
-    Hourly funding rate for an everlasting option.
+    Hourly funding rate for an everlasting option. Capped at ±max_rate × K
+    to prevent vol-surface poisoning from causing unbounded vault drain.
 
-    funding = (mark - payoff) / periods_per_day
+    funding = clip((mark - payoff) / periods_per_day, ±max_rate × K)
 
     Where payoff = intrinsic value, mark = TWAP of option price.
     Positive → longs pay shorts (normal regime: mark > intrinsic).
     """
     payoff = intrinsic(S, K, option_type)
-    return (mark - payoff) / FUNDING_PERIODS_PER_DAY
+    raw_rate = (mark - payoff) / FUNDING_PERIODS_PER_DAY
+    cap = _max_funding_rate_per_hour() * K
+    return max(-cap, min(raw_rate, cap))
 
 
 def funding_payment(
@@ -136,31 +159,22 @@ def everlasting_price_and_greeks(
     n_terms: int = DEFAULT_N_TERMS,
 ) -> tuple[float, Greeks]:
     """
-    Compute price and greeks in a single pass (shared BS evaluations).
-    Use this when you need both — avoids redundant computation.
+    Compute price and greeks in a single pass (shared term iteration).
+    Use this when you need both — avoids redundant iteration.
     """
     price = 0.0
-    agg = Greeks.zero()
+    delta = gamma = theta = vega = rho = 0.0
 
-    for n in range(n_terms):
-        weight = 0.5 ** (n + 1)
-        T = n * f
-
-        # price
-        p = bs_price(S, K, T, sigma, r, option_type)
-        price += weight * p
-
-        # greeks
+    for w, T in _terms(f, n_terms):
+        price += w * bs_price(S, K, T, sigma, r, option_type)
         g = bs_greeks(S, K, T, sigma, r, option_type)
-        agg = Greeks(
-            delta=agg.delta + weight * g.delta,
-            gamma=agg.gamma + weight * g.gamma,
-            theta=agg.theta + weight * g.theta,
-            vega=agg.vega + weight * g.vega,
-            rho=agg.rho + weight * g.rho,
-        )
+        delta += w * g.delta
+        gamma += w * g.gamma
+        theta += w * g.theta
+        vega += w * g.vega
+        rho += w * g.rho
 
-    return price, agg
+    return price, Greeks(delta=delta, gamma=gamma, theta=theta, vega=vega, rho=rho)
 
 
 def equivalent_dte(f: float = DEFAULT_FUNDING_PERIOD) -> float:
@@ -169,6 +183,7 @@ def equivalent_dte(f: float = DEFAULT_FUNDING_PERIOD) -> float:
 
     Heuristic: everlasting with funding period f behaves roughly like
     a European option with T ≈ 2f (Everstrike/Paradigm approximation).
+    Derivation: E[T] = Σ_{n=1}^∞ n·(1/2)^n · f = 2f.
 
     For Pacifica (f = 1 hour): equivalent_dte ≈ 0.083 days ≈ 2 hours.
     """

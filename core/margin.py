@@ -24,7 +24,10 @@ from core.types import (
 
 # ── scenario grid ──
 
-SPOT_SHOCKS = [-0.20, -0.10, 0.0, 0.10, 0.20]
+# Audit critical #5: ±20% was too narrow — crypto routinely moves 30-50%
+# in a day (March 2020, May 2021, FTX). 9 spot shocks × 3 vol shocks = 27
+# scenarios per position (was 15). Negligible compute impact.
+SPOT_SHOCKS = [-0.50, -0.30, -0.20, -0.10, 0.0, 0.10, 0.20, 0.30, 0.50]
 VOL_SHOCKS = [0.8, 1.0, 1.2]
 
 
@@ -90,8 +93,11 @@ def compute_position_margin(
                 worst_loss = loss
                 worst_desc = f"spot:{spot_shock:+.0%},vol:{vol_mult:.1f}x"
 
-    # floor: at least 5% of notional
-    worst_loss = max(worst_loss, 0.05 * notional)
+    # floor: at least 5% of notional-at-risk. Uses max(S, K) instead of S
+    # so deep-ITM short positions (K > S) get a strike-scaled floor rather
+    # than the under-collateralizing spot-only floor.
+    notional_at_risk = abs(size) * max(S, K)
+    worst_loss = max(worst_loss, 0.05 * notional_at_risk)
 
     return MarginResult(
         initial_margin=worst_loss,
@@ -118,8 +124,17 @@ def compute_spread_margin(
     if not legs:
         return MarginResult(0.0, 0.0, "empty", True, 0.0)
 
-    # evaluate portfolio P&L across spot range
-    spot_range = [S * (1.0 + x * 0.01) for x in range(-30, 31)]
+    # H7 fix: strike-aware sampling grid. Always sample at every leg's strike
+    # (kink point), ±5% around each strike (local gamma curvature), and a
+    # wide ±50% grid around current spot (matches bug #5's SPAN range).
+    strike_points: set[float] = set()
+    for leg in legs:
+        strike_points.add(leg.strike)
+        strike_points.add(leg.strike * 0.95)
+        strike_points.add(leg.strike * 1.05)
+    for x in range(-50, 51):
+        strike_points.add(S * (1.0 + x * 0.01))
+    spot_range = sorted(p for p in strike_points if p > 0)
 
     worst_pnl = float("inf")
     worst_spot = S
