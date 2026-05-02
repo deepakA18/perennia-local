@@ -26,7 +26,10 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 from db.models import UserWalletMapping  # noqa: E402
 from exchange.privy_signer import approve_builder_code_for_user  # noqa: E402
 
-BUILDER_CODE = os.environ.get("BUILDER_CODE", "0xinsiders")
+BUILDER_CODE = os.environ.get("BUILDER_CODE", "")
+if not BUILDER_CODE:
+    print("ERROR: BUILDER_CODE env var not set. Set it in .env (e.g., BUILDER_CODE=Pacifica for testnet).")
+    sys.exit(1)
 FEE_RATE     = os.environ.get("BUILDER_FEE_RATE", "0.0001")
 API_URL      = os.environ.get("PACIFICA_API_URL", "https://test-api.pacifica.fi/api/v1")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")

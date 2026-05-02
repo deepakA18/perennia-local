@@ -333,9 +333,14 @@ def get_components() -> Components:
     comp = Components()
 
     # Load keypair if available
+    from api.lib.config import get_settings
+    settings = get_settings()
     private_key = os.environ.get("PACIFICA_PRIVATE_KEY")
     api_url = os.environ.get("PACIFICA_API_URL", REST_URL)
-    builder_code = os.environ.get("BUILDER_CODE", "0xinsiders")
+    # BUILDER_CODE auto-resolves via api/lib/config.py based on PACIFICA_API_URL
+    # (testnet: "Pacifica", mainnet: BUILDER_CODE_MAINNET). Override by setting
+    # BUILDER_CODE in env directly (use "" to disable).
+    builder_code = settings.BUILDER_CODE
     builder_fee_address = os.environ.get("BUILDER_FEE_ADDRESS")
 
     if private_key:

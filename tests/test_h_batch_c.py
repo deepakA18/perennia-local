@@ -196,13 +196,22 @@ class TestMarketOrderHedgeGate:
         from engine.order_engine import OrderEngine, OrderInput
 
         class FakeQuoteEngine:
+            class _Greeks:
+                delta = 0.5
+                gamma = 0.0
+                theta = 0.0
+                vega = 0.0
+                rho = 0.0
+
             class _Quote:
                 ask = 100.0
                 bid = 95.0
                 ask_size = 10.0
                 bid_size = 10.0
-                delta = 0.5
                 margin_required = 50.0
+                greeks = None  # set in __init_subclass equivalent below
+
+            _Quote.greeks = _Greeks()
 
             def quote(self, asset, strike, spot, option_type, **kwargs):
                 return FakeQuoteEngine._Quote()

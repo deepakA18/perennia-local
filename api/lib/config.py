@@ -9,8 +9,15 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings
+
+# Sentinel: when BUILDER_CODE is left unset (default), resolve it from
+# PACIFICA_API_URL — testnet uses "Pacifica" (Pacifica's own registered
+# testnet code), mainnet uses the value of BUILDER_CODE_MAINNET (your
+# registered mainnet code, kept out of source). User can override either
+# by setting BUILDER_CODE explicitly.
+_BUILDER_CODE_AUTO = "<auto>"
 
 
 class Settings(BaseSettings):
@@ -31,7 +38,12 @@ class Settings(BaseSettings):
 
     # Pacifica signing
     PACIFICA_PRIVATE_KEY: str | None = Field(default=None)
-    BUILDER_CODE: str = Field(default="0xinsiders")
+    # BUILDER_CODE auto-resolves based on PACIFICA_API_URL: "Pacifica" on
+    # testnet, BUILDER_CODE_MAINNET on mainnet. Set BUILDER_CODE explicitly
+    # to override either (use "" to disable builder code on orders entirely).
+    BUILDER_CODE: str = Field(default=_BUILDER_CODE_AUTO)
+    # Mainnet builder code, kept out of source. Set in .env (gitignored).
+    BUILDER_CODE_MAINNET: str = Field(default="")
 
     # Builder fee collection — 0.01% on every buy/sell
     BUILDER_FEE_ADDRESS: str | None = Field(default=None)
@@ -68,6 +80,19 @@ class Settings(BaseSettings):
     PRICING_URL: str = Field(default="http://localhost:9000")
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
+
+    @field_validator("BUILDER_CODE", mode="after")
+    @classmethod
+    def _resolve_builder_code(cls, v: str, info) -> str:
+        """When BUILDER_CODE is unset (sentinel), pick from PACIFICA_API_URL."""
+        if v != _BUILDER_CODE_AUTO:
+            return v
+        api_url = info.data.get("PACIFICA_API_URL", "")
+        is_testnet = "test-api" in api_url
+        if is_testnet:
+            return "Pacifica"
+        # Mainnet: pull from BUILDER_CODE_MAINNET (kept in .env, out of source).
+        return info.data.get("BUILDER_CODE_MAINNET", "") or ""
 
 
 @lru_cache

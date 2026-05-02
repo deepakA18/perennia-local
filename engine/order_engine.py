@@ -106,14 +106,14 @@ class OrderEngine:
     async def _get_effective_price(
         self, asset: str, is_long: bool, size: float, quote: OptionQuote,
     ) -> dict[str, Any]:
-        delta_amount = (1 if is_long else -1) * quote.delta * size
+        delta_amount = (1 if is_long else -1) * quote.greeks.delta * size
         if self.hedge_engine:
             hedge_estimate = await self.hedge_engine.estimate_hedge_cost(asset, delta_amount)
         else:
-            hedge_estimate = {"available": True, "totalCost": 0, "slippageCost": 0, "feeCost": 0}
+            hedge_estimate = {"available": True, "total_cost": 0, "slippage_cost": 0, "fee_cost": 0}
 
         hedge_per_unit = (
-            hedge_estimate["totalCost"] / size
+            hedge_estimate["total_cost"] / size
             if hedge_estimate["available"] and size > EPSILON
             else 0
         )
@@ -249,7 +249,7 @@ class OrderEngine:
                     "quote": live["quote"],
                     "execution_price": effective["execution_price"](),
                     "fill_size": input.size,
-                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"],
+                    "hedge_cost_total": effective["hedge_estimate"]["total_cost"],
                 })
             except Exception as e:
                 return await self._reject_order(order.id, str(e))
@@ -269,7 +269,7 @@ class OrderEngine:
                     "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
                     "execution_price": effective["execution_price"](),
                     "fill_size": input.size,
-                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"],
+                    "hedge_cost_total": effective["hedge_estimate"]["total_cost"],
                 })
             except Exception as e:
                 return await self._reject_order(order.id, str(e))
@@ -288,7 +288,7 @@ class OrderEngine:
                     "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
                     "execution_price": effective["execution_price"](),
                     "fill_size": fill_size,
-                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"] * (fill_size / input.size),
+                    "hedge_cost_total": effective["hedge_estimate"]["total_cost"] * (fill_size / input.size),
                     "keep_order_open": False,
                 })
             except Exception as e:
@@ -302,7 +302,7 @@ class OrderEngine:
                     "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
                     "execution_price": effective["execution_price"](),
                     "fill_size": fill_size,
-                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"] * (fill_size / input.size),
+                    "hedge_cost_total": effective["hedge_estimate"]["total_cost"] * (fill_size / input.size),
                     "keep_order_open": fill_size + EPSILON < input.size,
                 })
             except Exception as e:
@@ -350,7 +350,7 @@ class OrderEngine:
                     "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
                     "execution_price": effective["execution_price"](),
                     "fill_size": fill_size,
-                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"] * (fill_size / remaining),
+                    "hedge_cost_total": effective["hedge_estimate"]["total_cost"] * (fill_size / remaining),
                     "keep_order_open": fill_size + EPSILON < remaining,
                 })
                 results.append(updated)
@@ -435,7 +435,7 @@ class OrderEngine:
                     "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
                     "execution_price": effective["execution_price"](),
                     "fill_size": fill_size,
-                    "hedge_cost_total": effective["hedge_estimate"]["totalCost"] * (fill_size / remaining),
+                    "hedge_cost_total": effective["hedge_estimate"]["total_cost"] * (fill_size / remaining),
                     "keep_order_open": fill_size + EPSILON < remaining,
                 })
                 results.append(updated)
