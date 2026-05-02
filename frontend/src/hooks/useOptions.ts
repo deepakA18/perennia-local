@@ -17,7 +17,7 @@ export function useOptions() {
 
   const getChain = useCallback(async (
     asset = 'BTC',
-    opts?: { period?: 'EV' | '1D' | '7D' | '30D'; strikeCount?: number | 'All' },
+    opts?: { period?: 'EV' | '1D' | '7D' | '30D'; strikeCount?: number },
   ) => {
     setLoading(true); setError(null);
     try {
@@ -26,7 +26,7 @@ export function useOptions() {
         params.set('period', opts.period);
       }
       if (opts?.strikeCount != null) {
-        params.set('strike_count', opts.strikeCount === 'All' ? 'all' : String(opts.strikeCount));
+        params.set('strike_count', String(opts.strikeCount));
       }
       return await fetchJSON<{ asset: string; spot: number; strikes: number[]; quotes: OptionQuote[] }>(`${API}/options/chain?${params.toString()}`);
     } catch (e: any) { setError(e.message); return null; }

@@ -400,7 +400,7 @@ export default function App() {
   const [spot, setSpot] = useState(0);
   const [strikes, setStrikes] = useState<number[]>([]);
   const [spread, setSpread] = useState<SpreadType>('Vertical');
-  const [chainStrikeCount, setChainStrikeCount] = useState<ChainStrikeCount>(15);
+  const [chainStrikeCount, setChainStrikeCount] = useState<ChainStrikeCount>(20);
   const [chainPeriod, setChainPeriod] = useState<ChainPeriod>('EV');
   const [fundingRaw, setFundingRaw] = useState(3600);
   const [orderLegs, setOrderLegs] = useState<OrderLeg[]>([]);

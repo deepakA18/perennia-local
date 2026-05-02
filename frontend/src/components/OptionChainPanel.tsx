@@ -26,10 +26,10 @@ const SUPPORTED_ASSETS = ['BTC', 'ETH', 'SOL', 'HYPE', 'BNB', 'AVAX'];
 
 const SPREAD_TYPES  = ['Single', 'Vertical', 'Straddle', 'Strangle', 'Butterfly', 'Condor'] as const;
 export type SpreadType = (typeof SPREAD_TYPES)[number];
-export type ChainStrikeCount = number | 'All';
+export type ChainStrikeCount = number;
 export type ChainPeriod = 'EV' | '1D' | '7D' | '30D';
 
-const STRIKE_COUNTS: ChainStrikeCount[] = [10, 15, 20, 30, 40, 'All'];
+const STRIKE_COUNTS: ChainStrikeCount[] = [10, 20, 40];
 const PERIODS = [
   { label: 'Everlasting', tag: 'EV' as ChainPeriod },
   { label: '1-Day',       tag: '1D' as ChainPeriod },
@@ -234,7 +234,6 @@ const OptionChainPanel = React.memo(function OptionChainPanel({
     [strikes, spot]);
 
   const filteredStrikes = useMemo(() => {
-    if (strikeCount === 'All') return strikes;
     if (strikes.length <= strikeCount) return strikes;
     const atmIdx = strikes.indexOf(atm);
     const half   = Math.floor(strikeCount / 2);
@@ -436,7 +435,7 @@ const OptionChainPanel = React.memo(function OptionChainPanel({
           <span style={{ fontFamily: MONO, fontSize: 10, color: GRAY }}>STRIKES</span>
           <Select
             value={String(strikeCount)}
-            onChange={v => onStrikeCountChange(v === 'All' ? 'All' : parseInt(v, 10))}
+            onChange={v => onStrikeCountChange(parseInt(v, 10))}
             options={STRIKE_COUNTS.map(c => ({ value: String(c), label: String(c) }))}
           />
 
