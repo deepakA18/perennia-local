@@ -93,11 +93,16 @@ class TestWidenedGridProducesMeaningfulMargin:
             f"got {result.initial_margin}"
         )
         # And the worst scenario should reference one of the wide shocks.
-        assert "spot:-50%" in result.worst_scenario or "spot:-30%" in result.worst_scenario
+        # Grid was expanded to ±80% to cover crypto tail events (e.g. FTX
+        # intraday -57% to -70%); any shock at -30% or beyond is acceptable.
+        assert any(
+            f"spot:{pct}" in result.worst_scenario
+            for pct in ("-30%", "-40%", "-50%", "-60%", "-80%")
+        )
 
     def test_worst_scenario_label_can_use_extreme_shocks(self):
-        """For a position whose worst case is at the -50% extreme, the
-        worst_scenario string should reference one of the new shocks."""
+        """For a short put far OTM the worst case is a deep spot crash —
+        with the ±80% grid the worst scenario should be one of the deep shocks."""
         S = 100_000.0
         K = 50_000.0
         size = 1.0
@@ -106,9 +111,10 @@ class TestWidenedGridProducesMeaningfulMargin:
             S=S, K=K, sigma=sigma, size=size,
             option_type=OptionType.PUT, is_long=False,
         )
-        # The worst case for a short put far OTM is when spot crashes —
-        # likely the -50% shock. Confirm via the worst_scenario string.
-        assert "spot:-50%" in result.worst_scenario or "spot:-30%" in result.worst_scenario
+        assert any(
+            f"spot:{pct}" in result.worst_scenario
+            for pct in ("-30%", "-40%", "-50%", "-60%", "-80%")
+        )
 
 
 class TestMonotonicityVsOldBehavior:

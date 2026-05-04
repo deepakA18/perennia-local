@@ -125,6 +125,145 @@ class TestHaltComposition:
         assert risk_engine.halt_reasons == []
 
 
+class TestHedgeFailureHalt:
+    """Hedge-failure circuit breaker. After N consecutive hedge order
+    failures on any symbol, RiskEngine arms a halt for cooldown seconds.
+    """
+
+    def _config(self, threshold: int = 3, cooldown: float = 60.0) -> RiskConfig:
+        return RiskConfig(
+            hedge_failure_threshold=threshold,
+            hedge_failure_cooldown=cooldown,
+        )
+
+    def test_fresh_engine_has_no_hedge_failure_halt(self, fixed_time):
+        engine = RiskEngine(config=self._config())
+        assert engine.is_halted is False
+        assert HaltReason.HEDGE_FAILURE not in engine.halt_reasons
+
+    def test_success_only_never_arms(self, fixed_time):
+        engine = RiskEngine(config=self._config())
+        for _ in range(10):
+            engine.report_hedge_outcome("BTC", success=True)
+        assert engine.is_halted is False
+
+    def test_failures_below_threshold_do_not_arm(self, fixed_time):
+        engine = RiskEngine(config=self._config(threshold=3))
+        engine.report_hedge_outcome("BTC", success=False)
+        engine.report_hedge_outcome("BTC", success=False)
+        # 2 < 3 → no halt yet
+        assert engine.is_halted is False
+
+    def test_threshold_failures_arm_halt(self, fixed_time):
+        engine = RiskEngine(config=self._config(threshold=3, cooldown=60.0))
+        for _ in range(3):
+            engine.report_hedge_outcome("BTC", success=False)
+        assert engine.is_halted is True
+        assert HaltReason.HEDGE_FAILURE in engine.halt_reasons
+
+    def test_halt_expires_after_cooldown(self, fixed_time):
+        engine = RiskEngine(config=self._config(threshold=3, cooldown=60.0))
+        for _ in range(3):
+            engine.report_hedge_outcome("BTC", success=False)
+        assert engine.is_halted is True
+
+        fixed_time.advance(61.0)
+        assert engine.is_halted is False
+        assert HaltReason.HEDGE_FAILURE not in engine.halt_reasons
+
+    def test_success_resets_counter(self, fixed_time):
+        engine = RiskEngine(config=self._config(threshold=3, cooldown=60.0))
+        engine.report_hedge_outcome("BTC", success=False)
+        engine.report_hedge_outcome("BTC", success=False)
+        engine.report_hedge_outcome("BTC", success=True)  # reset
+        # Two more failures should NOT trip the halt — counter restarted.
+        engine.report_hedge_outcome("BTC", success=False)
+        engine.report_hedge_outcome("BTC", success=False)
+        assert engine.is_halted is False
+
+    def test_counters_are_per_symbol(self, fixed_time):
+        engine = RiskEngine(config=self._config(threshold=3, cooldown=60.0))
+        engine.report_hedge_outcome("BTC", success=False)
+        engine.report_hedge_outcome("BTC", success=False)
+        engine.report_hedge_outcome("ETH", success=False)
+        # BTC at 2 failures, ETH at 1 — neither alone crosses threshold.
+        assert engine.is_halted is False
+
+        # Push BTC over the line — halt arms even though ETH is below threshold.
+        engine.report_hedge_outcome("BTC", success=False)
+        assert engine.is_halted is True
+        assert HaltReason.HEDGE_FAILURE in engine.halt_reasons
+
+    def test_post_cooldown_failure_rearms_without_intervening_success(
+        self, fixed_time,
+    ):
+        """Counter is NOT reset by halt expiry — a single more failure after
+        cooldown re-arms the halt. Confirms that recovery requires a real
+        successful fill, not just time."""
+        engine = RiskEngine(config=self._config(threshold=3, cooldown=60.0))
+        for _ in range(3):
+            engine.report_hedge_outcome("BTC", success=False)
+        assert engine.is_halted is True
+
+        fixed_time.advance(61.0)
+        assert engine.is_halted is False
+
+        # One more failure — counter at 4 ≥ threshold → halt re-arms immediately.
+        engine.report_hedge_outcome("BTC", success=False)
+        assert engine.is_halted is True
+
+    def test_emits_risk_event_on_arm(self, fixed_time):
+        from engine.risk_engine import RiskAlert
+
+        engine = RiskEngine(config=self._config(threshold=2, cooldown=60.0))
+        engine.report_hedge_outcome("BTC", success=False)
+        assert engine._risk_events == []
+        engine.report_hedge_outcome("BTC", success=False)
+        assert any(
+            e.alert == RiskAlert.HEDGE_FAILURE for e in engine._risk_events
+        )
+
+    def test_composes_with_other_halts(self, fixed_time):
+        engine = RiskEngine(config=self._config(threshold=2, cooldown=60.0))
+        engine._vol_halt_until = time.time() + 5.0
+        engine.arm_stale_data_halt(cooldown=10.0)
+        engine.report_hedge_outcome("BTC", success=False)
+        engine.report_hedge_outcome("BTC", success=False)
+
+        reasons = engine.halt_reasons
+        assert HaltReason.VOL_SPIKE in reasons
+        assert HaltReason.STALE_DATA in reasons
+        assert HaltReason.HEDGE_FAILURE in reasons
+
+
+class TestHedgeEngineReportsOutcomes:
+    """End-to-end: HedgeEngine.report wires through to RiskEngine when the
+    risk_engine arg is supplied; no-op when it isn't."""
+
+    def test_no_risk_engine_means_silent_noop(self, fixed_time):
+        from engine.hedge_engine import HedgeEngine
+
+        # Construct with risk_engine=None — _report should silently do nothing.
+        # We avoid touching client/state by calling _report directly.
+        h = HedgeEngine.__new__(HedgeEngine)
+        h._risk_engine = None
+        h._report("BTC", success=False)  # must not raise
+
+    def test_with_risk_engine_propagates(self, fixed_time):
+        from engine.hedge_engine import HedgeEngine
+
+        risk = RiskEngine(config=RiskConfig(
+            hedge_failure_threshold=2, hedge_failure_cooldown=60.0,
+        ))
+        h = HedgeEngine.__new__(HedgeEngine)
+        h._risk_engine = risk
+
+        h._report("BTC", success=False)
+        h._report("BTC", success=False)
+        assert risk.is_halted is True
+        assert HaltReason.HEDGE_FAILURE in risk.halt_reasons
+
+
 from api.main import _detect_stale_assets
 
 

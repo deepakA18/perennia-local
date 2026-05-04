@@ -15,15 +15,19 @@ All state access uses async engine.state module functions.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import engine.state as state
 from exchange.client import PacificaClient
 from exchange.types import OrderSide
+
+if TYPE_CHECKING:
+    from engine.risk_engine import RiskEngine
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +82,7 @@ class HedgeEngine:
         get_spot_price: Callable[[str], float | None] | None = None,
         get_lot_size: Callable[[str], float | None] | None = None,
         get_min_order_notional_usd: Callable[[str], float | None] | None = None,
+        risk_engine: "RiskEngine | None" = None,
     ):
         self.client = client
         self.config = config or HedgeConfig()
@@ -85,6 +90,31 @@ class HedgeEngine:
         self._get_spot_price = get_spot_price
         self._get_lot_size = get_lot_size
         self._get_min_order_notional_usd = get_min_order_notional_usd
+        # Optional: when provided, every hedge order outcome is reported so
+        # the risk engine can arm a circuit-breaker halt after repeated
+        # failures. Threshold/cooldown live in RiskConfig.
+        self._risk_engine = risk_engine
+        # Per-symbol asyncio.Lock around the perp-position read-modify-write
+        # in check_and_rebalance and unwind_hedge. Without this, a tick that
+        # yields on `await client.create_market_order` can race with an
+        # unwind triggered by a position close on the same symbol — both
+        # read the same `current_hedge`, both submit orders, the second
+        # write loses the first's update. Locking serializes per-symbol
+        # only, so BTC and ETH hedging stay parallel.
+        self._symbol_locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(self, symbol: str) -> asyncio.Lock:
+        """Lazy-create the lock for a symbol on first access."""
+        lock = self._symbol_locks.get(symbol)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._symbol_locks[symbol] = lock
+        return lock
+
+    def _report(self, symbol: str, *, success: bool) -> None:
+        if self._risk_engine is None:
+            return
+        self._risk_engine.report_hedge_outcome(symbol, success=success)
 
     def _snap_to_lot(self, symbol: str, size: float) -> float:
         """Floor size to the exchange's lot_size. No-op when lot info is missing."""
@@ -213,10 +243,25 @@ class HedgeEngine:
             }
 
     async def check_and_rebalance(self, symbol: str = "BTC") -> Any | None:
-        """
-        Core hedge loop. Call this on every price tick.
+        """Core hedge loop. Call this on every price tick.
+
+        Serializes per-symbol via self._lock_for(symbol) to prevent the
+        perp-position read-modify-write race with concurrent unwind_hedge
+        calls (both functions read state.get_perp_position, await an order
+        fill, then write state.update_perp_position — without the lock
+        the second writer overwrites the first).
 
         Returns the hedge order if one was placed, None if no action needed.
+        """
+        async with self._lock_for(symbol):
+            return await self._check_and_rebalance_locked(symbol)
+
+    async def _check_and_rebalance_locked(self, symbol: str) -> Any | None:
+        """Body of check_and_rebalance — caller MUST hold _lock_for(symbol).
+
+        Reads state.get_perp_position and writes state.update_perp_position
+        across an `await` on the exchange order, so the locked context is
+        load-bearing for correctness, not just for rate-limiting.
         """
         now = time.time()
         last = self._last_hedge_ts.get(symbol, 0.0)
@@ -288,6 +333,7 @@ class HedgeEngine:
                     "status": "failed",
                     "pacifica_order_id": str(result.get("order_id")) if result.get("order_id") is not None else None,
                 })
+                self._report(symbol, success=False)
                 return None
 
             hedge_order = await state.add_hedge_order({
@@ -303,6 +349,7 @@ class HedgeEngine:
             signed_delta = filled_amount if side == OrderSide.BID else -filled_amount
             state.update_perp_position(symbol, current_hedge + signed_delta)
             self._last_hedge_ts[symbol] = now
+            self._report(symbol, success=True)
 
             logger.info(
                 "Hedge filled: %s %.6f %s -> perp position now %.6f",
@@ -322,6 +369,7 @@ class HedgeEngine:
 
         except Exception as e:
             logger.error("Hedge order failed: %s", e)
+            self._report(symbol, success=False)
             return await state.add_hedge_order({
                 "symbol": symbol,
                 "side": side.value if hasattr(side, "value") else side,
@@ -331,14 +379,22 @@ class HedgeEngine:
             })
 
     async def unwind_hedge(self, symbol: str, size: float) -> Any | None:
-        """
-        Unwind a specific amount of hedge when an option position closes.
+        """Unwind a specific amount of hedge when an option position closes.
+
+        Serializes per-symbol via self._lock_for(symbol). Without the lock,
+        a concurrent check_and_rebalance can produce a lost-update on
+        state.update_perp_position (see check_and_rebalance docstring).
 
         size > 0 -> close long perp (sell)
         size < 0 -> close short perp (buy)
         """
         if abs(size) < 1e-10:
             return None
+        async with self._lock_for(symbol):
+            return await self._unwind_hedge_locked(symbol, size)
+
+    async def _unwind_hedge_locked(self, symbol: str, size: float) -> Any | None:
+        """Body of unwind_hedge — caller MUST hold _lock_for(symbol)."""
 
         side = OrderSide.ASK if size > 0 else OrderSide.BID
         order_size = self._snap_to_lot(symbol, abs(size))
@@ -371,6 +427,7 @@ class HedgeEngine:
                     "status": "failed",
                     "pacifica_order_id": str(result.get("order_id")) if result.get("order_id") is not None else None,
                 })
+                self._report(symbol, success=False)
                 try:
                     await self.sync_perp_position(symbol)
                 except Exception:
@@ -389,6 +446,7 @@ class HedgeEngine:
                 "status": "filled",
                 "pacifica_order_id": str(result.get("order_id")) if result.get("order_id") is not None else None,
             })
+            self._report(symbol, success=True)
 
             logger.info(
                 "Hedge unwound: %s %.6f %s",
@@ -405,6 +463,7 @@ class HedgeEngine:
 
         except Exception as e:
             logger.error("Hedge unwind failed: %s", e)
+            self._report(symbol, success=False)
             try:
                 await self.sync_perp_position(symbol)
             except Exception:

@@ -96,10 +96,17 @@ def everlasting_greeks(
 
 
 def _max_funding_rate_per_hour() -> float:
-    """Read MAX_FUNDING_RATE_BPS_PER_HOUR env var. Default 50 bps (0.5% of K/hour).
+    """Read MAX_FUNDING_RATE_BPS_PER_HOUR env var.
 
     Returns the per-strike rate cap as a fraction (e.g., 0.005 for 50 bps).
     Caps the absolute hourly funding payment at this fraction × strike.
+
+    Source of truth is api.lib.config.Settings, which resolves a per-env
+    default (testnet/mainnet) and writes it back into os.environ at app
+    boot. core/ deliberately reads the env var directly to avoid an
+    api → core dependency inversion. If the env var is unset (e.g. tests
+    that import core/ in isolation, or a misconfigured deploy), we fall
+    back to the testnet default — the safer-to-trade ceiling.
     """
     try:
         bps = float(os.environ.get("MAX_FUNDING_RATE_BPS_PER_HOUR", "50"))

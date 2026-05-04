@@ -7,6 +7,7 @@ Uses Pydantic BaseSettings for type-safe env var parsing with defaults.
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 
 from pydantic import AliasChoices, Field, field_validator
@@ -22,6 +23,19 @@ from pydantic_settings import BaseSettings
 #     kept out of source).
 # User can override either by setting BUILDER_CODE explicitly in env.
 _BUILDER_CODE_AUTO = "<auto>"
+
+# Funding-rate cap defaults, in basis points per hour, applied to strike.
+# Capped both directions to prevent vol-surface poisoning from causing
+# unbounded vault drain. Defaults differ by environment because the cap
+# is one of several safety layers (vol halts, insurance fund, halt-aware
+# order rejection); on testnet we keep the looser ceiling that exercises
+# the funding mechanism aggressively, while mainnet uses a tighter
+# ceiling so funding stays a mean-reversion nudge instead of a hidden
+# liquidation engine. Explicit MAX_FUNDING_RATE_BPS_PER_HOUR overrides
+# both. Sentinel -1.0 marks "use per-env default".
+_FUNDING_CAP_BPS_AUTO = -1.0
+_FUNDING_CAP_BPS_TESTNET = 50.0  # 0.5%/hr ≈ 12%/day — aggressive safety valve
+_FUNDING_CAP_BPS_MAINNET = 15.0  # 0.15%/hr ≈ 3.6%/day — gentler steady-state
 
 
 class Settings(BaseSettings):
@@ -86,6 +100,11 @@ class Settings(BaseSettings):
     # Pricing microservice (not needed in Python backend — direct function calls)
     PRICING_URL: str = Field(default="http://localhost:9000")
 
+    # Funding-rate cap (basis points per hour, applied to strike). Resolved
+    # per-env when left unset — see _FUNDING_CAP_BPS_* constants. Set
+    # MAX_FUNDING_RATE_BPS_PER_HOUR explicitly to override.
+    MAX_FUNDING_RATE_BPS_PER_HOUR: float = Field(default=_FUNDING_CAP_BPS_AUTO)
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
     @field_validator("BUILDER_CODE", mode="after")
@@ -100,8 +119,27 @@ class Settings(BaseSettings):
             return info.data.get("BUILDER_CODE_TESTNET", "") or ""
         return info.data.get("BUILDER_CODE_MAINNET", "") or ""
 
+    @field_validator("MAX_FUNDING_RATE_BPS_PER_HOUR", mode="after")
+    @classmethod
+    def _resolve_funding_cap(cls, v: float, info) -> float:
+        """Sentinel → per-env default; explicit value (any non-negative) wins."""
+        if v >= 0:
+            return v
+        api_url = info.data.get("PACIFICA_API_URL", "")
+        is_testnet = "test-api" in api_url
+        return _FUNDING_CAP_BPS_TESTNET if is_testnet else _FUNDING_CAP_BPS_MAINNET
+
 
 @lru_cache
 def get_settings() -> Settings:
-    """Cached settings singleton. Call once at startup."""
-    return Settings()
+    """Cached settings singleton. Call once at startup.
+
+    Side-effect: propagates the resolved funding-rate cap into os.environ so
+    core/everlasting.py can read it without importing from api/. We only
+    write when the env var is absent — preserving explicit overrides and
+    test monkeypatches.
+    """
+    s = Settings()
+    if "MAX_FUNDING_RATE_BPS_PER_HOUR" not in os.environ:
+        os.environ["MAX_FUNDING_RATE_BPS_PER_HOUR"] = str(s.MAX_FUNDING_RATE_BPS_PER_HOUR)
+    return s

@@ -153,14 +153,6 @@ class OrderEngine:
 
         position_id = result.get("position", {}).get("id") if isinstance(result.get("position"), dict) else None
 
-        await state.add_order_fill({
-            "order_id": order_id,
-            "position_id": position_id,
-            "fill_size": ctx["fill_size"],
-            "fill_price": ctx["execution_price"],
-            "hedge_cost": ctx.get("hedge_cost_total", 0),
-        })
-
         next_filled_size = order_like.filled_size + ctx["fill_size"]
         remaining_size = max(0, order_like.size - next_filled_size)
         remaining_margin = max(0, order_like.margin_reserved - reserved_margin_credit)
@@ -174,13 +166,27 @@ class OrderEngine:
             else:
                 final_status = state.OptionsOrderStatus.CANCELLED
 
-        return await state.update_order(order_id, {
-            "filled_size": next_filled_size,
-            "margin_reserved": 0 if remaining_size <= EPSILON else remaining_margin,
-            "status": final_status,
-            "last_error": ctx.get("last_error"),
-            "rejection_reason": ctx.get("rejection_reason"),
-        })
+        # Atomic fill insert + order status update. Replaces two separate
+        # commits (state.add_order_fill, state.update_order) — closes the
+        # failure boundary where a fill could land but the order's status
+        # update could fail in between, leaving an inconsistent row.
+        return await state.record_fill_and_update_order_atomic(
+            fill_data={
+                "order_id": order_id,
+                "position_id": position_id,
+                "fill_size": ctx["fill_size"],
+                "fill_price": ctx["execution_price"],
+                "hedge_cost": ctx.get("hedge_cost_total", 0),
+            },
+            order_id=order_id,
+            order_update={
+                "filled_size": next_filled_size,
+                "margin_reserved": 0 if remaining_size <= EPSILON else remaining_margin,
+                "status": final_status,
+                "last_error": ctx.get("last_error"),
+                "rejection_reason": ctx.get("rejection_reason"),
+            },
+        )
 
     async def _reject_order(self, order_id: str, message: str) -> Any:
         return await state.update_order(order_id, {
@@ -200,12 +206,49 @@ class OrderEngine:
 
         await self.risk_engine.refresh_account_state(input.user, self.get_spot_prices())
 
+        # Compute effective price once at submission. effective_ask / effective_bid
+        # include hedge cost, so margin reservation for market orders covers the
+        # all-in price the user actually pays — previously this used raw quote
+        # ask/bid and under-reserved by the hedge cost on long market orders.
+        # Limit orders keep limit_price as the reference because limit_price is
+        # already the user's hard ceiling (they pay min(effective_ask, limit_price)
+        # at fill time, never more than limit_price).
+        # Cached and reused by the market / FOK / IOC / GTC settle paths below.
+        effective = await self._get_effective_price(
+            input.asset, input.is_long, input.size, live["quote"],
+        )
+
         execution_reference = (
             input.limit_price
             if input.order_type in ("limit", "stop_limit") and input.limit_price is not None
-            else (live["quote"].ask if input.is_long else live["quote"].bid)
+            else (effective["effective_ask"] if input.is_long else effective["effective_bid"])
         )
         margin_reserved = self._margin_per_unit(input.is_long, live["quote"], execution_reference) * input.size
+
+        # Pre-trade gates (audit fix): validate per-user limits and protocol
+        # capacity BEFORE creating the order row. Without these, OI/delta
+        # caps and the fund-health-driven scaled limits silently don't
+        # apply to order acceptance — defeats the dynamic-limit work.
+        # Halted-mode rejection moves from "create + REJECTED row" to a
+        # raised TradeError; protocol-level halt logs cover audit, and the
+        # user sees the same error.
+        ok, reason = await self.risk_engine.validate_new_position(
+            user=input.user,
+            size=input.size,
+            margin_required=margin_reserved,
+        )
+        if not ok:
+            status = 503 if reason == "trading_halted" else 400
+            raise TradeError(reason, reason, status)
+
+        expected_delta = (
+            (1.0 if input.is_long else -1.0) * live["quote"].greeks.delta * input.size
+        )
+        ok, reason = await self.risk_engine.check_capacity_for_new_position(
+            asset=input.asset, size=input.size, expected_delta=expected_delta,
+        )
+        if not ok:
+            raise TradeError(reason, reason, 503)
 
         order = await state.create_order({
             "user": input.user,
@@ -237,9 +280,6 @@ class OrderEngine:
                 reasons = ", ".join(r.value for r in self.risk_engine.halt_reasons) or "unknown"
                 return await self._reject_order(order.id, f"Trading halted: {reasons}")
             # H8: market orders must check hedge availability (was: skipped).
-            effective = await self._get_effective_price(
-                input.asset, input.is_long, input.size, live["quote"],
-            )
             if not effective["hedge_estimate"]["available"]:
                 return await self._reject_order(order.id, "Hedge unavailable")
             try:
@@ -254,8 +294,8 @@ class OrderEngine:
             except Exception as e:
                 return await self._reject_order(order.id, str(e))
 
-        # Limit order: check if immediately marketable
-        effective = await self._get_effective_price(input.asset, input.is_long, input.size, live["quote"])
+        # Limit order: check if immediately marketable. Use the cached
+        # `effective` from the submission-time computation above.
         quote_size = live["quote"].ask_size if input.is_long else live["quote"].bid_size
         marketable = effective["hedge_estimate"]["available"] and effective["marketable_against_limit"](input.limit_price)
         fill_size = min(input.size, quote_size) if marketable else 0
@@ -264,6 +304,12 @@ class OrderEngine:
         if input.duration == "FOK":
             if not marketable or fill_size + EPSILON < input.size:
                 return await self._reject_order(order.id, "FOK order could not be fully filled at the limit price")
+            # Defense-in-depth halt check: validate_new_position already
+            # rejects on halt at the top, but halt could arm in the small
+            # window between that check and here.
+            if self.risk_engine.is_halted:
+                reasons = ", ".join(r.value for r in self.risk_engine.halt_reasons) or "unknown"
+                return await self._reject_order(order.id, f"Trading halted: {reasons}")
             try:
                 filled = await self._settle_fill(order.id, order, {
                     "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
@@ -283,6 +329,10 @@ class OrderEngine:
                     "margin_reserved": 0,
                     "last_error": "IOC order was not marketable",
                 })
+            # Defense-in-depth halt check (see FOK rationale above).
+            if self.risk_engine.is_halted:
+                reasons = ", ".join(r.value for r in self.risk_engine.halt_reasons) or "unknown"
+                return await self._reject_order(order.id, f"Trading halted: {reasons}")
             try:
                 filled = await self._settle_fill(order.id, order, {
                     "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
@@ -395,17 +445,30 @@ class OrderEngine:
             if not triggered:
                 continue
 
-            # Stop market: fill immediately at market
+            # Stop market: fill immediately at market — through the same
+            # hedge-availability gate as every other fill path. Without
+            # this, a stop cascade during a vol spike fills hedge-less,
+            # leaving the protocol with unhedgeable delta.
             if order.order_type == "stop":
+                effective = await self._get_effective_price(
+                    order.asset, order.is_long, remaining, live["quote"],
+                )
+                if not effective["hedge_estimate"]["available"]:
+                    results.append(
+                        await self._reject_order(order.id, "Hedge unavailable")
+                    )
+                    continue
                 try:
                     updated = await self._settle_fill(order.id, order, {
                         "spot": live["spot"], "vol": live["vol"], "quote": live["quote"],
-                        "execution_price": live["quote"].ask if order.is_long else live["quote"].bid,
+                        "execution_price": effective["execution_price"](),
                         "fill_size": remaining,
+                        "hedge_cost_total": effective["hedge_estimate"]["total_cost"],
                         "final_status": state.OptionsOrderStatus.FILLED,
                     })
                     await state.update_order(order.id, {"triggered_at": datetime.now(timezone.utc)})
                     results.append(updated)
+                    hedge_assets.add(order.asset)
                 except TradeError as e:
                     results.append(await self._reject_order(order.id, e.detail))
                 except Exception:

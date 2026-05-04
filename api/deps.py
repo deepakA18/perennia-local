@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from core.vol_surface import VolSurface
+from core.vol_surface import VolSurface, vol_surface_for_symbol
 from engine.funding_engine import FundingEngine
 from engine.hedge_engine import HedgeConfig, HedgeEngine
 from engine.options_book import OptionsBook
@@ -219,10 +219,22 @@ class Components:
         return self._market_float(symbol, "min_order_size")
 
     def _get_vol_surface(self, symbol: str) -> VolSurface:
-        """Get the per-asset vol surface, creating one on first access."""
+        """Get the per-asset vol surface, creating one on first access.
+
+        Surface is built from the symbol's calibration in
+        core.vol_surface._VOL_SURFACE_CONFIGS — unknown symbols fall back
+        to BTC defaults.
+        """
         if symbol not in self._vol_surfaces:
-            self._vol_surfaces[symbol] = VolSurface()
+            self._vol_surfaces[symbol] = vol_surface_for_symbol(symbol)
         return self._vol_surfaces[symbol]
+
+    def get_stale_external_vol_assets(self) -> list[str]:
+        """Assets whose external IV (Deribit) has gone stale past the
+        VolSurface threshold. Surfaces in get_risk_summary so operators
+        can see external-feed health without scraping logs.
+        """
+        return [s for s, surf in self._vol_surfaces.items() if surf.is_external_stale()]
 
     def update_spot(self, symbol: str, price: float) -> None:
         self._spot_prices[symbol] = price
@@ -382,7 +394,10 @@ def get_components() -> Components:
         vol_surface=comp.vol_surface,
         get_vol_surface=comp._get_vol_surface,
     )
-    comp.risk_engine = RiskEngine(config=RiskConfig())
+    comp.risk_engine = RiskEngine(
+        config=RiskConfig(),
+        get_vol_for_asset=comp.get_vol,
+    )
     comp.options_book = OptionsBook(
         hedge_engine=None,  # decoupled
         risk_engine=comp.risk_engine,
@@ -396,6 +411,7 @@ def get_components() -> Components:
             get_spot_price=comp.get_spot_price,
             get_lot_size=comp.get_lot_size,
             get_min_order_notional_usd=comp.get_min_order_notional_usd,
+            risk_engine=comp.risk_engine,
         )
 
     comp.order_engine = OrderEngine(

@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -105,16 +105,6 @@ async def get_open_positions(
         return list(result.scalars().all())
 
 
-async def create_position(data: dict[str, Any]) -> OptionPosition:
-    await ensure_account(data["user"])
-    async with await _get_session() as session:
-        pos = OptionPosition(**data)
-        session.add(pos)
-        await session.commit()
-        await session.refresh(pos)
-        return pos
-
-
 async def create_position_atomic(
     data: dict[str, Any],
     account_version: int,
@@ -147,18 +137,6 @@ async def create_position_atomic(
         return pos
 
 
-async def update_position(id: str, data: dict[str, Any]) -> OptionPosition:
-    async with await _get_session() as session:
-        pos = await session.get(OptionPosition, id)
-        if not pos:
-            raise ValueError(f"Position {id} not found")
-        for key, value in data.items():
-            setattr(pos, key, value)
-        await session.commit()
-        await session.refresh(pos)
-        return pos
-
-
 async def update_position_with_version(
     id: str, expected_version: int, data: dict[str, Any],
 ) -> None:
@@ -176,19 +154,6 @@ async def update_position_with_version(
         await session.commit()
         if result.rowcount == 0:
             raise StaleStateError("OptionPosition", id)
-
-
-async def close_position(id: str, realized_pnl: float, liquidated: bool = False) -> OptionPosition:
-    async with await _get_session() as session:
-        pos = await session.get(OptionPosition, id)
-        if not pos:
-            raise ValueError(f"Position {id} not found")
-        pos.status = PositionStatus.LIQUIDATED if liquidated else PositionStatus.CLOSED
-        pos.closed_at = datetime.utcnow()
-        pos.realized_pnl = realized_pnl
-        await session.commit()
-        await session.refresh(pos)
-        return pos
 
 
 # ── Atomic close operations ──
@@ -356,13 +321,43 @@ async def cancel_order(id: str, reason: str | None = None) -> OptionsOrder:
     })
 
 
-async def add_order_fill(data: dict[str, Any]) -> OrderFill:
+async def record_fill_and_update_order_atomic(
+    *,
+    fill_data: dict[str, Any],
+    order_id: str,
+    order_update: dict[str, Any],
+) -> OptionsOrder:
+    """Atomic insert OrderFill + update OptionsOrder in one transaction.
+
+    Closes one of the failure boundaries inside OrderEngine._settle_fill.
+    Previously the fill insert and order status update were two separate
+    commits; if the second failed after the first, an OrderFill row could
+    exist for an order whose status hadn't been advanced (or vice versa).
+
+    The remaining gap is between options_book.open_position (which has its
+    own atomic Position+cash transaction) and this function. That gap is
+    rarer and recoverable manually via the OrderFill / Position pairing —
+    closing it would require coordinating sessions across layers.
+
+    Returns the updated OptionsOrder. Raises ValueError if the order_id
+    doesn't exist (matches update_order's contract).
+    """
     async with await _get_session() as session:
-        fill = OrderFill(**data)
-        session.add(fill)
-        await session.commit()
-        await session.refresh(fill)
-        return fill
+        async with session.begin():
+            session.add(OrderFill(**fill_data))
+            result = await session.execute(
+                update(OptionsOrder)
+                .where(OptionsOrder.id == order_id)
+                .values(**order_update)
+            )
+            if result.rowcount == 0:
+                raise ValueError(f"Order {order_id} not found")
+        order_row = (
+            await session.execute(
+                select(OptionsOrder).where(OptionsOrder.id == order_id)
+            )
+        ).scalar_one()
+        return order_row
 
 
 async def get_expired_orders(now: datetime | None = None) -> list[OptionsOrder]:
@@ -424,12 +419,12 @@ async def ensure_account(user: str) -> AccountState:
 
 
 async def get_account(user: str) -> AccountState | None:
-    await ensure_account(user)
-    async with await _get_session() as session:
-        result = await session.execute(
-            select(AccountState).where(AccountState.user == user)
-        )
-        return result.scalar_one_or_none()
+    """Return the account, creating it if missing. Single round trip via
+    ensure_account (was: ensure_account + a redundant re-select). Type
+    stays Optional for back-compat with callers that defensively None-check
+    even though ensure_account now guarantees a row.
+    """
+    return await ensure_account(user)
 
 
 async def get_account_if_exists(user: str) -> AccountState | None:
@@ -438,19 +433,6 @@ async def get_account_if_exists(user: str) -> AccountState | None:
             select(AccountState).where(AccountState.user == user)
         )
         return result.scalar_one_or_none()
-
-
-async def update_account_state(user: str, data: dict[str, Any]) -> AccountState:
-    async with await _get_session() as session:
-        result = await session.execute(
-            select(AccountState).where(AccountState.user == user)
-        )
-        account = result.scalar_one()
-        for key, value in data.items():
-            setattr(account, key, value)
-        await session.commit()
-        await session.refresh(account)
-        return account
 
 
 async def update_account_state_with_version(
@@ -471,6 +453,31 @@ async def update_account_state_with_version(
             raise StaleStateError("AccountState", user)
 
 
+def _equity_components(
+    *,
+    cash_balance: float,
+    positions: list[OptionPosition],
+) -> tuple[float, float]:
+    """Pure helper: derive (equity, total_margin_locked) from cash + positions.
+
+    Used by both `account_equity` (own session, single-snapshot read) and
+    the locked-tx body of `withdraw` (must read inside the same tx as the
+    cash mutation). Centralizing the formula here prevents the two paths
+    from drifting out of sync as the equity definition evolves.
+    """
+    from engine.accounting import position_value_signed
+
+    open_contribution = 0.0
+    margin_locked = 0.0
+    for pos in positions:
+        value = position_value_signed(
+            is_long=pos.is_long, current_mark=pos.current_mark, size=pos.size,
+        )
+        open_contribution += value - pos.accumulated_funding
+        margin_locked += pos.margin_locked
+    return cash_balance + open_contribution, margin_locked
+
+
 async def account_equity(user: str) -> float:
     """Total equity = cash_balance + Σ sign × current_mark × size − Σ accumulated_funding.
 
@@ -478,27 +485,29 @@ async def account_equity(user: str) -> float:
     so the position-value contribution to equity is the signed mark value, not the
     mark-to-market gain.
     """
-    from engine.accounting import position_value_signed
-
     account = await get_account(user)
     if not account:
         return 0.0
     positions = await get_open_positions(user=user)
-    open_contribution = 0.0
-    for pos in positions:
-        value = position_value_signed(
-            is_long=pos.is_long, current_mark=pos.current_mark, size=pos.size,
-        )
-        open_contribution += value - pos.accumulated_funding
-    return account.cash_balance + open_contribution
+    equity, _ = _equity_components(
+        cash_balance=account.cash_balance, positions=positions,
+    )
+    return equity
 
 
 async def apply_realized_pnl(user: str, amount: float) -> float:
+    """Atomic cash mutation. Bumps version so concurrent version-checked
+    readers detect the change — without this, an in-flight refresh of
+    margin state could overwrite based on stale cash_balance.
+    """
     async with await _get_session() as session:
         result = await session.execute(
             update(AccountState)
             .where(AccountState.user == user)
-            .values(cash_balance=AccountState.cash_balance + amount)
+            .values(
+                cash_balance=AccountState.cash_balance + amount,
+                version=AccountState.version + 1,
+            )
             .returning(AccountState.cash_balance)
         )
         await session.commit()
@@ -514,19 +523,101 @@ async def deposit(user: str, amount: float) -> None:
 
 
 async def withdraw(user: str, amount: float) -> None:
+    """Atomic withdrawal: check withdrawable >= amount and apply the cash
+    debit in a single transaction with the account row locked.
+
+    Closes a money-loss race: previously withdrawable was read without a
+    lock, then cash was debited separately — two concurrent withdraws
+    could both pass the check on the same balance and both apply, paying
+    out 2× withdrawable. The SELECT FOR UPDATE here serializes any
+    concurrent writers on this account, including the deposit path
+    (which goes through apply_realized_pnl → plain UPDATE that takes
+    the same row-level exclusive lock).
+
+    Margin and equity are recomputed inside the transaction so a fill
+    that lands mid-withdraw is reflected before the check.
+
+    Raises ValueError on insufficient withdrawable. The AccountEvent log
+    is recorded outside the tx — losing the log on a crash leaves the
+    cash mutation correct but the audit trail incomplete; that's the
+    acceptable failure mode (the existing pattern across the file).
+    """
     if amount <= 0:
         raise ValueError("Withdrawal amount must be positive")
-    withdrawable = await get_withdrawable(user)
-    if amount > withdrawable + 1e-8:
-        raise ValueError(
-            f"Insufficient withdrawable balance: requested ${amount:.6f}, "
-            f"available ${withdrawable:.6f}"
-        )
-    await apply_realized_pnl(user, -amount)
+    await ensure_account(user)
+
+    async with await _get_session() as session:
+        async with session.begin():
+            # Lock the account row for the duration of the tx.
+            account = (
+                await session.execute(
+                    select(AccountState)
+                    .where(AccountState.user == user)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if account is None:
+                raise ValueError(f"Account {user} not found")
+
+            # Read margin/equity components inside the tx so any concurrent
+            # fill or position close that just committed is reflected.
+            positions = list(
+                (
+                    await session.execute(
+                        select(OptionPosition).where(
+                            OptionPosition.user == user,
+                            OptionPosition.status == PositionStatus.OPEN,
+                        )
+                    )
+                ).scalars().all()
+            )
+
+            equity, margin_locked = _equity_components(
+                cash_balance=account.cash_balance, positions=positions,
+            )
+
+            order_margin = float(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(OptionsOrder.margin_reserved), 0))
+                        .where(
+                            OptionsOrder.user == user,
+                            OptionsOrder.status.in_([
+                                OptionsOrderStatus.CREATED,
+                                OptionsOrderStatus.OPEN,
+                                OptionsOrderStatus.PARTIALLY_FILLED,
+                            ]),
+                        )
+                    )
+                ).scalar_one()
+                or 0.0
+            )
+
+            withdrawable = max(0.0, equity - margin_locked - order_margin)
+            if amount > withdrawable + 1e-8:
+                raise ValueError(
+                    f"Insufficient withdrawable balance: requested ${amount:.6f}, "
+                    f"available ${withdrawable:.6f}"
+                )
+
+            # Apply cash debit + version bump inside the same tx.
+            await session.execute(
+                update(AccountState)
+                .where(AccountState.user == user)
+                .values(
+                    cash_balance=AccountState.cash_balance - amount,
+                    version=AccountState.version + 1,
+                )
+            )
+
     await record_account_event(user, "withdrawal", f"Withdrew ${amount:.6f}", amount)
 
 
 async def get_withdrawable(user: str) -> float:
+    """Read-only withdrawable estimate. Note: not safe for atomic
+    decision-making — `withdraw` does its own locked recomputation
+    inside the tx. This function is for display/UX surfaces only.
+    """
     equity = await account_equity(user)
     margin_locked, order_margin = await total_margin_locked(user=user), await total_order_margin_reserved(user)
     return max(0.0, equity - margin_locked - order_margin)
@@ -584,50 +675,6 @@ async def get_insurance_fund_balance() -> float:
         return fund.balance
 
 
-async def draw_from_insurance_fund(
-    user: str, amount: float, reason: str = "liquidation_deficit",
-) -> float:
-    balance = await get_insurance_fund_balance()
-    draw_amount = max(0.0, min(amount, balance))
-    if draw_amount <= 0:
-        return 0.0
-
-    async with await _get_session() as session:
-        async with session.begin():
-            await session.execute(
-                update(InsuranceFund)
-                .where(InsuranceFund.id == "singleton")
-                .values(balance=InsuranceFund.balance - draw_amount)
-            )
-            session.add(InsuranceDraw(user=user, amount=draw_amount, reason=reason))
-
-    await record_account_event(
-        user, "insurance_draw",
-        f"Insurance fund absorbed ${draw_amount:.4f}",
-        draw_amount, {"reason": reason},
-    )
-    return draw_amount
-
-
-async def record_socialized_loss(
-    user: str, amount: float, reason: str = "insurance_exhausted",
-) -> float:
-    loss_amount = max(0.0, amount)
-    if loss_amount <= 0:
-        return 0.0
-
-    async with await _get_session() as session:
-        session.add(SocializedLossEvent(user=user, amount=loss_amount, reason=reason))
-        await session.commit()
-
-    await record_account_event(
-        user, "socialized_loss",
-        f"Socialized loss recorded: ${loss_amount:.4f}",
-        loss_amount, {"reason": reason},
-    )
-    return loss_amount
-
-
 async def handle_liquidation_deficit_atomic(
     user: str, deficit: float,
 ) -> dict[str, float]:
@@ -652,7 +699,10 @@ async def handle_liquidation_deficit_atomic(
             await session.execute(
                 update(AccountState)
                 .where(AccountState.user == user)
-                .values(cash_balance=AccountState.cash_balance + deficit)
+                .values(
+                    cash_balance=AccountState.cash_balance + deficit,
+                    version=AccountState.version + 1,
+                )
             )
 
             if draw_amount > 0:
@@ -672,15 +722,6 @@ async def handle_liquidation_deficit_atomic(
 
 
 # ── Funding events ──
-
-async def add_funding_event(data: dict[str, Any]) -> FundingEvent:
-    async with await _get_session() as session:
-        event = FundingEvent(**data)
-        session.add(event)
-        await session.commit()
-        await session.refresh(event)
-        return event
-
 
 async def settle_funding_atomic(
     *,
@@ -736,33 +777,59 @@ async def add_hedge_order(data: dict[str, Any]) -> HedgeOrder:
 
 # ── Aggregate queries ──
 
+def _signed_greek_sum(greek_col):
+    """Build a SQL expression for Σ (sign × greek × size) over open positions
+    on the asset. Sign comes from is_long via a CASE WHEN — keeps the sum
+    in SQL instead of hydrating every position into Python."""
+    sign = case((OptionPosition.is_long.is_(True), 1.0), else_=-1.0)
+    return func.coalesce(func.sum(sign * greek_col * OptionPosition.size), 0.0)
+
+
 async def net_delta(asset: str) -> float:
-    positions = await get_open_positions(asset=asset)
-    return sum(
-        (1.0 if pos.is_long else -1.0) * pos.delta * pos.size
-        for pos in positions
-    )
+    async with await _get_session() as session:
+        result = await session.execute(
+            select(_signed_greek_sum(OptionPosition.delta))
+            .where(
+                OptionPosition.status == PositionStatus.OPEN,
+                OptionPosition.asset == asset,
+            )
+        )
+        return float(result.scalar() or 0.0)
 
 
 async def net_gamma(asset: str) -> float:
-    positions = await get_open_positions(asset=asset)
-    return sum(
-        (1.0 if pos.is_long else -1.0) * pos.gamma * pos.size
-        for pos in positions
-    )
+    async with await _get_session() as session:
+        result = await session.execute(
+            select(_signed_greek_sum(OptionPosition.gamma))
+            .where(
+                OptionPosition.status == PositionStatus.OPEN,
+                OptionPosition.asset == asset,
+            )
+        )
+        return float(result.scalar() or 0.0)
 
 
 async def net_vega(asset: str) -> float:
-    positions = await get_open_positions(asset=asset)
-    return sum(
-        (1.0 if pos.is_long else -1.0) * pos.vega * pos.size
-        for pos in positions
-    )
+    async with await _get_session() as session:
+        result = await session.execute(
+            select(_signed_greek_sum(OptionPosition.vega))
+            .where(
+                OptionPosition.status == PositionStatus.OPEN,
+                OptionPosition.asset == asset,
+            )
+        )
+        return float(result.scalar() or 0.0)
 
 
 async def total_margin_locked(user: str | None = None) -> float:
-    positions = await get_open_positions(user=user)
-    return sum(pos.margin_locked for pos in positions)
+    async with await _get_session() as session:
+        stmt = select(
+            func.coalesce(func.sum(OptionPosition.margin_locked), 0.0)
+        ).where(OptionPosition.status == PositionStatus.OPEN)
+        if user:
+            stmt = stmt.where(OptionPosition.user == user)
+        result = await session.execute(stmt)
+        return float(result.scalar() or 0.0)
 
 
 async def position_count(user: str | None = None) -> int:

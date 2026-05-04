@@ -25,9 +25,14 @@ from core.types import (
 # ── scenario grid ──
 
 # Audit critical #5: ±20% was too narrow — crypto routinely moves 30-50%
-# in a day (March 2020, May 2021, FTX). 9 spot shocks × 3 vol shocks = 27
-# scenarios per position (was 15). Negligible compute impact.
-SPOT_SHOCKS = [-0.50, -0.30, -0.20, -0.10, 0.0, 0.10, 0.20, 0.30, 0.50]
+# in a day (March 2020, May 2021, FTX). Tail extended to ±80% because those
+# events hit -57% to -70% intraday. 15 spot shocks × 3 vol shocks = 45
+# scenarios per position. Negligible compute impact.
+SPOT_SHOCKS = [
+    -0.80, -0.60, -0.50, -0.40, -0.30, -0.20, -0.10,
+    0.0,
+    0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.80,
+]
 VOL_SHOCKS = [0.8, 1.0, 1.2]
 
 
@@ -57,10 +62,11 @@ def compute_position_margin(
     Short options: SPAN-like scenario analysis.
     """
     entry_price = everlasting_price(S, K, sigma, r, f, option_type)
-    notional = abs(size) * S
 
     if is_long:
-        # long option: max loss = premium paid
+        # Long option: premium paid is the max loss, so we lock the full
+        # premium. This is margin_locked (collateral the user can't withdraw),
+        # NOT risk margin — long options have no incremental scenario risk.
         margin = entry_price * abs(size)
         return MarginResult(
             initial_margin=margin,

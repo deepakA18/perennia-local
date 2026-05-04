@@ -226,6 +226,14 @@ class TestMarketOrderHedgeGate:
             async def refresh_account_state(self, user, spots):
                 return []
 
+            async def validate_new_position(self, **kwargs):
+                # Pass through — this test targets the hedge gate, not the
+                # new pre-trade validation gate.
+                return True, "ok"
+
+            async def check_capacity_for_new_position(self, **kwargs):
+                return True, "ok"
+
         class FakeHedgeEngine:
             async def estimate_hedge_cost(self, asset, delta_amount):
                 return {"available": False, "totalCost": 0, "slippageCost": 0, "feeCost": 0}

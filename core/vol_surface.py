@@ -43,6 +43,53 @@ def _max_ratio_from_env(default: float = 2.0) -> float:
     return max(1.0, min(value, 10.0))
 
 
+@dataclass(frozen=True, slots=True)
+class VolSurfaceConfig:
+    """Per-asset tunable parameters for VolSurface construction.
+
+    Only params whose right value differs across assets live here. Items
+    that are universal (vol_risk_premium, EWMA halflife, max_ratio,
+    funding-skew sensitivity) stay on VolSurface itself. Defaults match
+    BTC's historical calibration so a no-arg VolSurfaceConfig() is the
+    BTC-equivalent surface.
+    """
+    # Crash-premium gradient applied to log-moneyness. More negative = more
+    # OTM-put bid (stronger crash insurance demand).
+    structural_skew: float = -0.50
+
+    # Lower bound on internal IV. Asset-typical quiet-market vol.
+    vol_floor: float = 0.40
+
+    # Cold-start variance for EWMAVol; should match the asset's typical
+    # realized vol so the surface starts near market levels.
+    seed_variance: float = 0.1225  # = (35% vol)^2
+
+    # OI-imbalance smile curvature. Higher = sharper wings.
+    smile_sensitivity: float = 4.0
+
+
+# All assets currently use BTC defaults. Calibration for ETH/SOL/HYPE is
+# deferred — see commit history. Add per-asset entries here when tuned
+# from real order-flow data; unknown symbols fall back to default.
+_DEFAULT_VOL_SURFACE_CONFIG = VolSurfaceConfig()
+_VOL_SURFACE_CONFIGS: dict[str, VolSurfaceConfig] = {
+    "BTC": _DEFAULT_VOL_SURFACE_CONFIG,
+    "ETH": _DEFAULT_VOL_SURFACE_CONFIG,
+    "SOL": _DEFAULT_VOL_SURFACE_CONFIG,
+    "HYPE": _DEFAULT_VOL_SURFACE_CONFIG,
+}
+
+
+def vol_surface_config_for(symbol: str) -> VolSurfaceConfig:
+    """Look up the config for an asset, falling back to default for unknowns."""
+    return _VOL_SURFACE_CONFIGS.get(symbol, _DEFAULT_VOL_SURFACE_CONFIG)
+
+
+def vol_surface_for_symbol(symbol: str) -> "VolSurface":
+    """Construct a VolSurface calibrated for the given asset."""
+    return VolSurface.from_config(vol_surface_config_for(symbol))
+
+
 @dataclass
 class EWMAVol:
     """
@@ -190,6 +237,23 @@ class VolSurface:
     _external_updated_at: float = field(init=False, default=0.0)
     _external_stale_seconds: float = field(init=False, default=120.0)  # stale after 2 min
 
+    @classmethod
+    def from_config(cls, config: "VolSurfaceConfig") -> "VolSurface":
+        """Construct a VolSurface from a per-asset config.
+
+        Wires `seed_variance` into a fresh `EWMAVol` and applies
+        `smile_sensitivity` (which is `init=False` on the dataclass) post-
+        init. Universal params (vol_risk_premium, max_ratio, etc.) keep
+        their class defaults.
+        """
+        surface = cls(
+            ewma=EWMAVol(seed_variance=config.seed_variance),
+            structural_skew=config.structural_skew,
+            vol_floor=config.vol_floor,
+        )
+        surface._smile_sensitivity = config.smile_sensitivity
+        return surface
+
     def update_price(self, price: float, timestamp: float) -> None:
         """Feed mark price observation for EWMA vol."""
         self.ewma.update(price, timestamp)
@@ -228,6 +292,23 @@ class VolSurface:
         if self._external_atm_iv <= 0:
             return False
         return (time.time() - self._external_updated_at) < self._external_stale_seconds
+
+    def is_external_stale(self, *, now: float | None = None) -> bool:
+        """True iff external was loaded once and is now older than the
+        staleness threshold. False when no external has ever been loaded
+        (treated as "absent" rather than "stale" — silent fallback to
+        internal-only is by-design for assets without an external feed).
+        """
+        if self._external_atm_iv <= 0 or self._external_updated_at <= 0:
+            return False
+        cur = now if now is not None else time.time()
+        return (cur - self._external_updated_at) >= self._external_stale_seconds
+
+    def external_age_seconds(self) -> float | None:
+        """Seconds since last external IV update, or None if never loaded."""
+        if self._external_updated_at <= 0:
+            return None
+        return time.time() - self._external_updated_at
 
     def _get_external_iv(self, strike: float, spot: float) -> float | None:
         """Interpolate external IV for a given strike, or return ATM."""

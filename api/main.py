@@ -420,6 +420,17 @@ async def _risk_loop(comp: Components) -> None:
             if events:
                 logger.warning("Risk events: %s", [e.alert.value for e in events])
 
+            # 4a. Fund-health re-evaluation. Drives dynamic risk-limit
+            # scaling — must run after refresh_account_state inside
+            # check_all so total_margin_locked reflects this tick.
+            await comp.risk_engine.update_fund_health_state()
+
+            # 4b. Surface stale external-IV assets so operators see them
+            # in /risk/summary without log scraping.
+            comp.risk_engine.update_stale_external_state(
+                comp.get_stale_external_vol_assets(),
+            )
+
             # 5. Execute pending liquidations
             users = await state.users_with_open_positions()
             for user in users:
