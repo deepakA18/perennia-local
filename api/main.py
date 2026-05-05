@@ -375,18 +375,27 @@ async def _funding_loop(comp: Components) -> None:
 
 
 async def _hedge_loop(comp: Components) -> None:
-    """Continuous delta hedge monitoring (every 5s)."""
+    """Continuous delta hedge monitoring (every 1s).
+
+    Was 5s — tightened in audit fix 4b. Combined with the inline unwind
+    in OptionsBook.close_position (4a), this drops the worst-case
+    unhedged window from ~7.5s to ~2s for general drift events and
+    ~500ms for close events. HedgeConfig.min_interval_seconds (default
+    2.0) still throttles per-symbol firing, so the loop running 5x more
+    often doesn't directly produce 5x more Pacifica orders — it just
+    detects drift sooner.
+    """
     while True:
         try:
             if comp.hedge_engine is None or comp.risk_engine is None or comp.risk_engine.is_halted:
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(1.0)
                 continue
             assets = await state.get_open_position_assets()
             for asset in assets:
                 await comp.hedge_engine.check_and_rebalance(asset)
         except Exception as exc:
             report_error(exc, component="hedge-engine", operation="check_and_rebalance")
-        await asyncio.sleep(5.0)
+        await asyncio.sleep(1.0)
 
 
 async def _risk_loop(comp: Components) -> None:

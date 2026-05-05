@@ -208,6 +208,8 @@ class TestMarketOrderHedgeGate:
                 bid = 95.0
                 ask_size = 10.0
                 bid_size = 10.0
+                margin_required_long = 50.0
+                margin_required_short = 75.0
                 margin_required = 50.0
                 greeks = None  # set in __init_subclass equivalent below
 

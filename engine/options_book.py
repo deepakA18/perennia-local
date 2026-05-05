@@ -193,8 +193,16 @@ class OptionsBook:
             entry_mark,
         )
 
-        # Update quote engine inventory so bid/ask sizes reflect new position
-        pass  # Quote engine inventory synced via background loop
+        # Update quote engine inventory so the spread widens when the
+        # protocol accumulates one-sided exposure. Read fresh net
+        # inventory from DB (self-healing across restarts; cheap SQL
+        # aggregation). Without this call, k_inventory in the spread
+        # formula was silently dead — see audit fix.
+        try:
+            net = await state.net_inventory_at_strike(asset, strike, option_type)
+            self.quote_engine.update_inventory(asset, strike, option_type, net)
+        except Exception as e:
+            logger.warning("Failed to update quote inventory after open: %s", e)
 
         # Hedge handled by 5s rebalance loop -- no inline call
 
@@ -282,6 +290,41 @@ class OptionsBook:
                 )
                 exit_mark = quote.bid if fresh_pos.is_long else quote.ask
 
+                # Symmetric hedge-cost pass-through (audit fix 5).
+                # Opens charge effective_ask = ask + hedge_cost; closes
+                # must symmetrically pay effective_bid = bid - hedge_cost
+                # (longs) or charge effective_ask = ask + hedge_cost
+                # (shorts). Without this, the protocol absorbs the
+                # perp-unwind cost on every close, eating into spread
+                # revenue. The close hedge is the reverse of the open
+                # hedge — opening a long call took protocol-long-perp,
+                # closing it sells perp — so the cost-estimate
+                # delta_amount negates the open's sign convention.
+                if self.hedge_engine is not None and size_to_close > 0:
+                    sign_factor = 1.0 if fresh_pos.is_long else -1.0
+                    close_delta_amount = (
+                        -sign_factor * fresh_pos.delta * size_to_close
+                    )
+                    try:
+                        hedge_estimate = await self.hedge_engine.estimate_hedge_cost(
+                            fresh_pos.asset, close_delta_amount,
+                        )
+                        if hedge_estimate.get("available"):
+                            hedge_per_unit = (
+                                hedge_estimate["total_cost"] / size_to_close
+                            )
+                            if fresh_pos.is_long:
+                                # User selling back → receives bid - cost
+                                exit_mark = max(0.0, exit_mark - hedge_per_unit)
+                            else:
+                                # User buying back → pays ask + cost
+                                exit_mark = exit_mark + hedge_per_unit
+                    except Exception as e:
+                        logger.warning(
+                            "Hedge cost estimate failed; closing at raw quote: %s",
+                            e,
+                        )
+
             sign = self._position_sign(fresh_pos.is_long)
             close_fraction = min(1.0, size_to_close / max(current_size, 1e-12))
 
@@ -361,6 +404,17 @@ class OptionsBook:
                 )
                 margin_released = max(0.0, margin_before - new_margin)
 
+            # Hedge unwind size for the inline rebalance below. Derivation:
+            # state.net_delta is sum(sign × delta × size) over open
+            # positions, and the hedge engine targets perp = net_delta.
+            # When this position closes, net_delta drops by
+            # (sign × delta × size_to_close), so the perp must drop by
+            # the same amount. unwind_hedge convention: size > 0 → SELL
+            # perp (decrease), size < 0 → BUY perp (increase), so:
+            #     unwind_size = sign × delta × size_to_close
+            sign_factor = 1.0 if fresh_pos.is_long else -1.0
+            unwind_size = sign_factor * fresh_pos.delta * size_to_close
+
             final_result = {
                 "closed_size": size_to_close,
                 "remaining_size": remaining_size,
@@ -369,6 +423,8 @@ class OptionsBook:
                 "funding_paid": funding_share,
                 "realized_pnl": realized_pnl,
                 "margin_released": margin_released,
+                "asset": fresh_pos.asset,
+                "unwind_size": unwind_size,
             }
 
         await state.with_optimistic_retry(_close_attempt)
@@ -385,15 +441,53 @@ class OptionsBook:
             r["realized_pnl"],
         )
 
-        # Bug #12 fix: clear mark samples for fully closed position
+        # Bug #12 fix: clear mark samples for fully closed position.
+        # The cleanup is a memory hint (TWAP samples for funding settle),
+        # not correctness — closing a position with stale samples around
+        # is fine. But silently swallowing means a recurring failure
+        # leaks memory invisibly; log so operators can see it.
         if r["remaining_size"] == 0:
             key = f"{position_id}:{pos.strike}:{pos.option_type}"
             try:
                 state.clear_mark_samples(key, time.time() + 86400)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(
+                    "Failed to clear mark samples for closed %s: %s",
+                    position_id, e,
+                )
 
-        pass  # Quote engine inventory synced via background loop
+        # Update quote engine inventory after a close (mirror of open).
+        try:
+            net = await state.net_inventory_at_strike(
+                pos.asset, pos.strike, pos.option_type,
+            )
+            self.quote_engine.update_inventory(
+                pos.asset, pos.strike, pos.option_type, net,
+            )
+        except Exception as e:
+            logger.warning("Failed to update quote inventory after close: %s", e)
+
+        # Inline hedge unwind. Without this, the protocol holds naked
+        # exposure equal to the closed position's delta until the next
+        # _hedge_loop tick (~1s after audit fix 4b). With this, the
+        # exposure window collapses to ~500ms (just the perp-order
+        # latency). If the unwind fails (Pacifica down, hedge halt
+        # armed), the periodic rebalance loop is the fallback — we do
+        # NOT fail the close. unwind_hedge already handles tiny sizes
+        # internally, but we skip the call entirely to avoid acquiring
+        # the per-symbol asyncio lock for a no-op.
+        hedge_unwound = False
+        if self.hedge_engine is not None and abs(r["unwind_size"]) > 1e-10:
+            try:
+                unwind_result = await self.hedge_engine.unwind_hedge(
+                    r["asset"], r["unwind_size"],
+                )
+                hedge_unwound = unwind_result is not None
+            except Exception as e:
+                logger.warning(
+                    "Inline hedge unwind failed for %s; rebalance loop will catch up: %s",
+                    position_id, e,
+                )
 
         return {
             "position_id": position_id,
@@ -404,7 +498,7 @@ class OptionsBook:
             "funding_paid": round(r["funding_paid"], 6),
             "realized_pnl": round(r["realized_pnl"], 6),
             "margin_released": round(r["margin_released"], 6),
-            "hedge_unwound": False,
+            "hedge_unwound": hedge_unwound,
             "liquidated": liquidated,
             "reason": reason,
         }
@@ -416,6 +510,13 @@ class OptionsBook:
 
         Also records mark TWAP samples for funding settlement.
         Uses version-checked updates to avoid stomping concurrent changes.
+
+        Audit fix: margin_locked is intentionally NOT written here — that
+        field is owned by RiskEngine.refresh_account_state, which writes
+        the portfolio-margin apportioned share. Previously update_marks
+        wrote naked per-position margin, then refresh re-wrote it; the
+        in-between window left margin_locked at the wrong value for any
+        reader (get_withdrawable, validate_new_position, etc.).
         """
         positions = await state.get_open_positions()
         for pos in positions:
@@ -429,13 +530,9 @@ class OptionsBook:
                 price, greeks = everlasting_price_and_greeks(
                     S=spot, K=pos.strike, sigma=sigma, r=self.r, f=self.f, option_type=otype,
                 )
-                new_margin = self._current_margin_requirement(
-                    is_long=pos.is_long, mark=price,
-                    size=pos.size, strike=pos.strike, option_type=pos.option_type,
-                    spot=spot, sigma=sigma,
-                )
 
-                # Version-checked update (Bug: prevents stomping concurrent changes)
+                # Version-checked update (Bug: prevents stomping concurrent changes).
+                # Note: no margin_locked here — see docstring.
                 await state.update_position_with_version(pos.id, pos.version, {
                     "current_mark": price,
                     "current_spot": spot,
@@ -443,7 +540,6 @@ class OptionsBook:
                     "gamma": greeks.gamma,
                     "theta": greeks.theta,
                     "vega": greeks.vega,
-                    "margin_locked": new_margin,
                 })
 
                 # Record mark TWAP sample for funding settlement
@@ -564,18 +660,31 @@ class OptionsBook:
             await self.risk_engine.set_liquidation_in_progress(user, True)
             try:
                 if account.margin_state == AccountMarginState.FULL_LIQUIDATION_PENDING:
-                    # Full liquidation: close all positions
+                    # Full liquidation: close all positions. Each close is
+                    # wrapped so one bad position doesn't abort the rest —
+                    # next risk-loop tick will retry whatever didn't close.
                     for pos in positions:
                         spot = spot_prices.get(pos.asset)
                         if spot is None or spot <= 0:
                             continue
-                        result = await self.close_position(
-                            position_id=pos.id,
-                            spot=spot,
-                            liquidated=True,
-                            reason="full_liquidation",
-                        )
-                        results.append(result)
+                        try:
+                            result = await self.close_position(
+                                position_id=pos.id,
+                                spot=spot,
+                                liquidated=True,
+                                reason="full_liquidation",
+                            )
+                            results.append(result)
+                        except TradeError as e:
+                            logger.warning(
+                                "[Liquidation] full close failed for %s (user %s): %s — continuing",
+                                pos.id, user[:8], e.detail,
+                            )
+                        except Exception as e:
+                            logger.error(
+                                "[Liquidation] unexpected error closing %s (user %s): %s — continuing",
+                                pos.id, user[:8], e,
+                            )
 
                     # Handle deficit atomically (Bug #5 fix)
                     equity = await state.account_equity(user)
@@ -599,13 +708,24 @@ class OptionsBook:
                         spot = spot_prices.get(pos.asset)
                         if spot is None or spot <= 0:
                             continue
-                        result = await self.close_position(
-                            position_id=pos.id,
-                            spot=spot,
-                            liquidated=True,
-                            reason="partial_liquidation",
-                        )
-                        results.append(result)
+                        try:
+                            result = await self.close_position(
+                                position_id=pos.id,
+                                spot=spot,
+                                liquidated=True,
+                                reason="partial_liquidation",
+                            )
+                            results.append(result)
+                        except TradeError as e:
+                            logger.warning(
+                                "[Liquidation] partial close failed for %s (user %s): %s — continuing",
+                                pos.id, user[:8], e.detail,
+                            )
+                        except Exception as e:
+                            logger.error(
+                                "[Liquidation] unexpected error closing %s (user %s): %s — continuing",
+                                pos.id, user[:8], e,
+                            )
 
                     # Final refresh after loop
                     await self.risk_engine.refresh_account_state(user, spot_prices)

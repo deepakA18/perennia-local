@@ -70,6 +70,17 @@ class OptionQuote:
     mid: float
     iv: float
     greeks: Greeks
+    # Per-side margin per unit. Long margin = entry-premium-floor (cheap);
+    # short margin = SPAN-derived worst-case (typically much larger for
+    # OTM options). Order engine picks the right one based on the user's
+    # side. Audit fix: previously only one `margin_required` field existed
+    # and was computed as the long-side number, causing short orders to
+    # under-reserve at acceptance and flip into maintenance breach right
+    # after fill.
+    margin_required_long: float
+    margin_required_short: float
+    # Back-compat alias for callers/serializers that pre-date the split.
+    # Equals margin_required_long.
     margin_required: float
     funding_rate_hourly: float  # projected hourly funding payment per contract
 

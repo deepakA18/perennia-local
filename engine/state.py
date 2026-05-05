@@ -821,6 +821,35 @@ async def net_vega(asset: str) -> float:
         return float(result.scalar() or 0.0)
 
 
+async def net_inventory_at_strike(
+    asset: str, strike: float, option_type: str,
+) -> float:
+    """Protocol's net signed inventory at one (asset, strike, option_type).
+
+    Convention: protocol is the counterparty, so a user's long is the
+    protocol's short. Returns:
+      positive → users are net short → protocol is net long
+      negative → users are net long  → protocol is net short
+
+    Used by quote_engine to widen spreads when the protocol accumulates
+    one-sided exposure. Re-read fresh after every open/close so the
+    computation is self-healing across process restarts.
+    """
+    async with await _get_session() as session:
+        # Sign convention: user-long → protocol-short → -1; user-short → protocol-long → +1
+        sign = case((OptionPosition.is_long.is_(True), -1.0), else_=1.0)
+        stmt = select(
+            func.coalesce(func.sum(sign * OptionPosition.size), 0.0)
+        ).where(
+            OptionPosition.status == PositionStatus.OPEN,
+            OptionPosition.asset == asset,
+            OptionPosition.strike == strike,
+            OptionPosition.option_type == option_type,
+        )
+        result = await session.execute(stmt)
+        return float(result.scalar() or 0.0)
+
+
 async def total_margin_locked(user: str | None = None) -> float:
     async with await _get_session() as session:
         stmt = select(

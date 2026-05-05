@@ -81,7 +81,23 @@ class OrderEngine:
         self.quote_ttl_sec = quote_ttl_sec
 
     def _margin_per_unit(self, is_long: bool, quote: OptionQuote, execution_price: float) -> float:
-        return max(quote.margin_required, execution_price) if is_long else quote.margin_required
+        """Per-unit margin reservation, side-specific.
+
+        Audit fix: previously used quote.margin_required for both sides,
+        which is the long-side number (entry-premium floor) — under-
+        reserves short orders. Short positions need SPAN-derived margin,
+        which is now exposed as margin_required_short.
+
+        getattr fallback handles quote-like objects that pre-date the
+        split (mostly test fakes) — they route to the back-compat
+        margin_required field, preserving the old behavior. Production
+        OptionQuote always has the new fields populated.
+        """
+        if is_long:
+            # Long floor: at least cover the premium they'd pay.
+            long_margin = getattr(quote, "margin_required_long", quote.margin_required)
+            return max(long_margin, execution_price)
+        return getattr(quote, "margin_required_short", quote.margin_required)
 
     def _remaining_size(self, order: Any) -> float:
         return max(0, order.size - order.filled_size)

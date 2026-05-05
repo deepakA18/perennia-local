@@ -40,6 +40,9 @@ class _Quote:
     ask_size = 10.0
     bid_size = 10.0
     mid = 97.5
+    # Side-specific margins (audit fix).
+    margin_required_long = 50.0
+    margin_required_short = 75.0
     margin_required = 50.0
     greeks = _Greeks()
 
