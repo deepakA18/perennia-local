@@ -42,11 +42,43 @@ TOKEN_PROGRAM = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 ASSOCIATED_TOKEN_PROGRAM = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
 SYSTEM_PROGRAM = Pubkey.from_string("11111111111111111111111111111111")
 
-MIN_AGENT_SOL = 0.01
+# Conservative default — RPC requests should complete in single-digit
+# seconds. Without an explicit timeout, solana-py's AsyncClient inherits
+# httpx's no-timeout default, so a slow / hung RPC blocks the deposit
+# verify or withdrawal flow indefinitely.
+RPC_TIMEOUT_SECONDS = 15.0
 
 
 def _get_rpc_url() -> str:
-    return os.environ.get("SOLANA_RPC_URL", "https://api.devnet.solana.com")
+    """SOLANA_RPC_URL must be set explicitly. Audit fix: the previous
+    devnet default was a footgun — a mainnet deploy that forgot to set
+    the env var would silently route real custody transactions to
+    devnet. We now refuse to default to either network; both must be
+    deliberate.
+    """
+    url = os.environ.get("SOLANA_RPC_URL", "")
+    if not url:
+        raise RuntimeError(
+            "SOLANA_RPC_URL is not set. Configure explicitly — refusing "
+            "to default to a network to prevent accidentally signing on "
+            "the wrong chain (devnet vs mainnet)."
+        )
+    return url
+
+
+def _get_required_mint() -> str:
+    """USDP_MINT must be set explicitly. Audit fix: when unset, the
+    previous code accepted any token mint, allowing a user to deposit
+    a worthless token and have it credited at face value.
+    """
+    mint = os.environ.get("USDP_MINT", "")
+    if not mint:
+        raise RuntimeError(
+            "USDP_MINT is not set. Configure explicitly — refusing to "
+            "accept arbitrary token mints would let users credit their "
+            "account with worthless tokens."
+        )
+    return mint
 
 
 # ── ATA helpers ──────────────────────────────────────────────────────────────
@@ -105,32 +137,6 @@ def _transfer_checked_ix(
     )
 
 
-# ── SOL balance management ───────────────────────────────────────────────────
-
-
-async def ensure_agent_wallet_sol_balance(
-    agent_wallet_address: str,
-    min_sol: float = MIN_AGENT_SOL,
-) -> None:
-    """Ensure the agent wallet has enough SOL to pay transaction fees."""
-    async with AsyncClient(_get_rpc_url()) as client:
-        pubkey = Pubkey.from_string(agent_wallet_address)
-        resp = await client.get_balance(pubkey)
-        lamports = resp.value if hasattr(resp, "value") else 0
-        current_sol = lamports / 1e9
-
-    if current_sol >= min_sol:
-        return
-
-    msg = (
-        f"Agent wallet {agent_wallet_address} has {current_sol:.4f} SOL "
-        f"(minimum {min_sol:.3f} required for withdrawals). "
-        f"Fund this wallet from the user's EOA and retry."
-    )
-    logger.warning("[vault] %s", msg)
-    raise Exception(msg)
-
-
 # ── Deposit: build unsigned transaction ──────────────────────────────────────
 
 
@@ -156,7 +162,7 @@ async def build_deposit_transaction(
     master_ata = get_ata(master, mint)
     agent_ata = get_ata(agent, mint)
 
-    async with AsyncClient(_get_rpc_url()) as client:
+    async with AsyncClient(_get_rpc_url(), timeout=RPC_TIMEOUT_SECONDS) as client:
         resp = await client.get_latest_blockhash(commitment="finalized")
         blockhash = resp.value.blockhash
 
@@ -188,7 +194,7 @@ async def verify_deposit_transaction(
     Fetch a confirmed Solana transaction and verify it contains an SPL token
     transfer to the user's agentWallet ATA. Returns deposit details or raises.
     """
-    async with AsyncClient(_get_rpc_url()) as client:
+    async with AsyncClient(_get_rpc_url(), timeout=RPC_TIMEOUT_SECONDS) as client:
         sig = Signature.from_string(tx_signature)
         resp = await client.get_transaction(
             sig,
@@ -207,7 +213,8 @@ async def verify_deposit_transaction(
 
     # Extract parsed instructions from the transaction
     agent_pubkey = Pubkey.from_string(agent_wallet_address)
-    usdp_mint = os.environ.get("USDP_MINT", "")
+    # Audit fix: required, not optional. See _get_required_mint.
+    usdp_mint = _get_required_mint()
 
     # Get the JSON representation to walk parsed instructions
     tx_json = tx_data.to_json()
@@ -258,8 +265,9 @@ async def verify_deposit_transaction(
         if not authority or amount <= 0:
             continue
 
-        # If USDP_MINT is configured, reject other mints
-        if usdp_mint and mint_str != usdp_mint:
+        # Reject any non-USDP mint. (USDP_MINT is required at this point —
+        # _get_required_mint raised earlier if it was unset.)
+        if mint_str != usdp_mint:
             raise Exception(f"Unsupported token mint {mint_str} — only {usdp_mint} accepted")
 
         return {
@@ -321,8 +329,18 @@ async def _sign_and_send_solana_transaction(
 
     if response.status_code not in (200, 201):
         body = response.text
-        logger.error("Privy sign-and-send failed %s: %s", response.status_code, body)
-        raise Exception(f"Privy transaction signing failed ({response.status_code}): {body}")
+        # Log the full body server-side so operators have the context.
+        logger.error(
+            "Privy sign-and-send failed for wallet %s: status=%s body=%s",
+            wallet_id, response.status_code, body,
+        )
+        # Audit fix: do NOT include the raw Privy body in the exception
+        # message — it propagates to the frontend via the route's error
+        # response and could leak Privy-internal IDs, partial wallet
+        # info, or auth-related details. Generic message + status only.
+        raise Exception(
+            f"Withdrawal signing failed (HTTP {response.status_code})"
+        )
 
     data: dict[str, Any] = response.json()
     # Privy returns { hash: "<tx_signature>" } or { data: { hash: "..." } }
@@ -354,7 +372,7 @@ async def execute_withdrawal(
     agent_ata = get_ata(agent, mint)
     master_ata = get_ata(master, mint)
 
-    async with AsyncClient(_get_rpc_url()) as client:
+    async with AsyncClient(_get_rpc_url(), timeout=RPC_TIMEOUT_SECONDS) as client:
         resp = await client.get_latest_blockhash(commitment="finalized")
         blockhash = resp.value.blockhash
 

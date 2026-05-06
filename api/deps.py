@@ -25,7 +25,8 @@ from engine.order_engine import OrderEngine
 from engine.quote_engine import QuoteEngine
 from engine.risk_engine import RiskConfig, RiskEngine
 from exchange.client import PacificaClient
-from exchange.constants import DATA_REST_URL, DATA_WS_URL, REST_URL
+from exchange.account_stream import make_account_positions_handler
+from exchange.constants import DATA_REST_URL, DATA_WS_URL, REST_URL, WS_URL
 from exchange.signer import get_public_key, load_keypair
 from exchange.websocket import PacificaWebSocket
 
@@ -165,6 +166,7 @@ class Components:
     _vol_surfaces: dict[str, VolSurface] = field(default_factory=dict)
     exchange_client: PacificaClient | None = None
     ws_feed: PacificaWebSocket | None = None
+    account_ws: PacificaWebSocket | None = None  # private channels for hedge wallet
     hedge_engine: HedgeEngine | None = None
     funding_engine: FundingEngine | None = None
     risk_engine: RiskEngine | None = None
@@ -368,6 +370,22 @@ def get_components() -> Components:
             logger.info("Exchange client initialized: %s (%s)", api_url, pubkey[:8])
             if builder_fee_address:
                 logger.info("Builder fee address: %s", builder_fee_address)
+
+            # Private-channel WS for the protocol's hedge account.
+            # Push-based perp-position state — replaces the post-fill
+            # local update + REST poll pattern. The data feed (ws_feed
+            # below) handles public market data on a separate connection.
+            trading_ws_url = os.environ.get("PACIFICA_WS_URL", WS_URL)
+            comp.account_ws = PacificaWebSocket(
+                url=trading_ws_url,
+                account=pubkey,
+            )
+            comp.account_ws.on(
+                "account_positions",
+                make_account_positions_handler(tracked_symbols=comp.active_symbols),
+            )
+            comp.account_ws.subscribe("account_positions")
+            logger.info("Account WS feed: %s (account=%s...)", trading_ws_url, pubkey[:8])
         except Exception as e:
             logger.warning("Failed to initialize exchange client: %s", e)
 
@@ -376,6 +394,13 @@ def get_components() -> Components:
     data_api_url = os.environ.get("PACIFICA_DATA_API_URL", DATA_REST_URL)
     comp.data_api_url = data_api_url
     if data_ws_url:
+        # Public-data feed: this WS is constructed WITHOUT an `account`
+        # because we only subscribe to public channels here. To add
+        # real-time hedge-state streams (account_positions, account_trades)
+        # later, build a SECOND PacificaWebSocket pointed at the trading
+        # WS endpoint with `account=<protocol_hedge_wallet_pubkey>` —
+        # those private subscriptions would replace the post-fill +
+        # REST-sync pattern in hedge_engine with push-based state.
         comp.ws_feed = PacificaWebSocket(url=data_ws_url)
         # "prices" streams every symbol on a ~3s cadence. Per-symbol "trades"
         # fills in between ticks when the market is active. We don't consume

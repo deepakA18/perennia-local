@@ -28,6 +28,7 @@ from db.models import (
     OptionPosition,
     OptionsOrder,
     OrderFill,
+    ProcessedDeposit,
     SocializedLossEvent,
 )
 from db.session import get_session_factory
@@ -520,6 +521,75 @@ async def deposit(user: str, amount: float) -> None:
     await ensure_account(user)
     await apply_realized_pnl(user, amount)
     await record_account_event(user, "deposit", f"Deposited ${amount:.6f}", amount)
+
+
+async def credit_verified_deposit_atomic(
+    *,
+    tx_signature: str,
+    user: str,
+    amount: float,
+    mint: str,
+    sender: str | None,
+) -> bool:
+    """Atomic on-chain deposit credit with idempotency.
+
+    Inserts a ProcessedDeposit row keyed on tx_signature, credits cash,
+    and writes the audit event — all in one transaction. Returns True
+    if newly processed, False if a row with this tx_signature already
+    exists (replay / retry).
+
+    Replaces the prior non-atomic flow:
+      1. Check in-memory `_processed_tx_signatures` set
+      2. Call state.deposit (which credits then logs)
+      3. Add to in-memory set
+
+    The old flow had three failure modes: (a) process restart wiped the
+    set → same tx claimable twice; (b) multi-worker drift → each worker
+    had its own set; (c) crash between credit and set-add → idempotency
+    record missed. The new function eliminates all three by using DB-
+    level uniqueness on tx_signature inside a single tx.
+    """
+    if amount <= 0:
+        raise ValueError("Deposit amount must be positive")
+    await ensure_account(user)
+
+    async with await _get_session() as session:
+        try:
+            async with session.begin():
+                session.add(ProcessedDeposit(
+                    tx_signature=tx_signature,
+                    user=user,
+                    amount=amount,
+                    mint=mint,
+                    sender=sender,
+                ))
+                # Cash credit + version bump (matches apply_realized_pnl semantics).
+                await session.execute(
+                    update(AccountState)
+                    .where(AccountState.user == user)
+                    .values(
+                        cash_balance=AccountState.cash_balance + amount,
+                        version=AccountState.version + 1,
+                    )
+                )
+                # Event log includes tx_signature for audit reconciliation.
+                session.add(AccountEvent(
+                    user=user,
+                    event_type="deposit",
+                    message=f"Deposited ${amount:.6f}",
+                    amount=amount,
+                    details={
+                        "mint": mint,
+                        "tx_signature": tx_signature,
+                        "sender": sender,
+                    },
+                ))
+            return True
+        except IntegrityError:
+            # tx_signature already exists — caller is retrying a credited
+            # deposit. The session.begin() block has rolled back; nothing
+            # was credited this call.
+            return False
 
 
 async def withdraw(user: str, amount: float) -> None:

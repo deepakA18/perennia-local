@@ -210,6 +210,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         comp.ws_feed.on("prices", _on_market)
         tasks.append(asyncio.create_task(comp.ws_feed.connect()))
 
+    # Private-channel WS for the protocol's trading account. Streams
+    # account_positions snapshots that update _perp_positions in real
+    # time, replacing the post-fill local update + REST sync pattern.
+    # Constructed in deps.py only when the exchange client was loaded
+    # successfully (private key available).
+    if comp.enable_background_tasks and comp.account_ws:
+        tasks.append(asyncio.create_task(comp.account_ws.connect()))
+
     if comp.enable_background_tasks:
         tasks.append(asyncio.create_task(_rest_price_poll_loop(comp, last_exchange_update)))
         tasks.append(asyncio.create_task(_stale_price_watcher_loop(comp, last_exchange_update)))
@@ -234,6 +242,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await comp.exchange_client.close()
     if comp.ws_feed:
         await comp.ws_feed.disconnect()
+    if comp.account_ws:
+        await comp.account_ws.disconnect()
     await close_engine()
     logger.info("Shutdown complete.")
 

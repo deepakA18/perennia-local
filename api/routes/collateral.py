@@ -35,8 +35,11 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Track processed tx signatures to prevent double-credits
-_processed_tx_signatures: set[str] = set()
+# Idempotency for deposit verification is now DB-backed via
+# state.credit_verified_deposit_atomic + the ProcessedDeposit table.
+# The previous in-memory `_processed_tx_signatures` set was vulnerable
+# to process restarts (set wiped → tx claimable twice) and multi-worker
+# drift (separate sets per worker).
 
 
 # ── Agent wallet resolution ──
@@ -184,17 +187,6 @@ async def deposit_verify(request: Request, body: DepositVerifyBody) -> Any:
         return JSONResponse(status_code=e.status_code, content={"code": e.code, "message": str(e)})
 
     try:
-        # Idempotency guard
-        if body.tx_signature in _processed_tx_signatures:
-            account = await state.get_account(user)
-            equity = await state.account_equity(user)
-            return {
-                "user": user,
-                "already_processed": True,
-                "cashBalance": round(account.cash_balance if account else 0, 6),
-                "equity": round(equity, 6),
-            }
-
         wallet_info = await _resolve_agent_wallet_info(user)
 
         from exchange.vault import verify_deposit_transaction  # type: ignore[import-untyped]
@@ -203,21 +195,44 @@ async def deposit_verify(request: Request, body: DepositVerifyBody) -> Any:
             wallet_info["agent_wallet"],
         )
 
-        # Log sender mismatch (still credit — on-chain verified)
+        # Third-party deposit policy (deliberate): a transfer to your own
+        # agent ATA gets credited regardless of which wallet sent it. The
+        # auth-gated verify endpoint already restricts claims to the user
+        # who owns the destination ATA; the sender ≠ master_wallet case
+        # is a voluntary on-chain transfer to your custody (gift, fee-
+        # paying friend, multisig leg). Confused-user mispastes are the
+        # sender's responsibility, not the system's. We log at INFO when
+        # sender differs so the audit trail captures the source wallet.
         if (
             wallet_info["master_wallet"]
             and deposit_info["sender"].lower() != wallet_info["master_wallet"].lower()
         ):
-            logger.warning(
-                "Deposit sender %s does not match registered masterWallet %s for user %s — crediting anyway",
-                deposit_info["sender"], wallet_info["master_wallet"], user,
+            logger.info(
+                "Third-party deposit credited for user %s: sender=%s (registered master=%s)",
+                user, deposit_info["sender"], wallet_info["master_wallet"],
             )
 
-        await state.deposit(user, deposit_info["amount"])
-        _processed_tx_signatures.add(body.tx_signature)
+        # Atomic credit + idempotency record + event log (audit fix:
+        # replaces the prior in-memory `_processed_tx_signatures` check
+        # which lost state on restart and across workers).
+        newly_processed = await state.credit_verified_deposit_atomic(
+            tx_signature=body.tx_signature,
+            user=user,
+            amount=deposit_info["amount"],
+            mint=deposit_info.get("mint", ""),
+            sender=deposit_info.get("sender"),
+        )
 
         account = await state.get_account(user)
         equity = await state.account_equity(user)
+
+        if not newly_processed:
+            return {
+                "user": user,
+                "already_processed": True,
+                "cashBalance": round(account.cash_balance if account else 0, 6),
+                "equity": round(equity, 6),
+            }
 
         logger.info(
             "On-chain deposit verified and credited: user=%s amount=%s mint=%s tx=%s",
@@ -299,17 +314,13 @@ async def withdraw(request: Request, body: WithdrawBody) -> Any:
                 },
             )
 
-        from exchange.vault import (  # type: ignore[import-untyped]
-            ensure_agent_wallet_sol_balance,
-            execute_withdrawal,
-        )
-        # SOL check is advisory — log a warning but don't block the withdrawal.
-        # The on-chain tx will fail naturally if gas is truly insufficient.
-        try:
-            await ensure_agent_wallet_sol_balance(wallet_info["agent_wallet"])
-        except Exception as sol_exc:
-            logger.warning("Agent wallet SOL balance low: %s — proceeding anyway", sol_exc)
-
+        from exchange.vault import execute_withdrawal  # type: ignore[import-untyped]
+        # Note: an under-funded agent wallet (insufficient SOL for fees)
+        # surfaces naturally as an on-chain tx failure → Privy returns
+        # an error → we raise. A pre-flight check would add an extra RPC
+        # round-trip on every withdrawal just to log a warning, so we
+        # rely on the natural failure path. Out-of-band balance
+        # monitoring is the right place for SOL-low alerts.
         tx_signature = await execute_withdrawal(
             wallet_info["agent_wallet_privy_id"],
             wallet_info["agent_wallet"],

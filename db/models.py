@@ -272,3 +272,36 @@ class UserWalletMapping(Base):
         Index("UserWalletMapping_masterWallet_idx", "masterWallet"),
         Index("UserWalletMapping_agentWallet_idx", "agentWallet"),
     )
+
+
+# ── Deposit idempotency ──
+
+
+class ProcessedDeposit(Base):
+    """Persistent record of an on-chain deposit tx that has been credited.
+
+    Replaces an in-memory `_processed_tx_signatures` set that was vulnerable
+    to:
+      - process restart (set wiped → same tx claimable twice)
+      - multi-worker drift (each worker had its own set)
+      - non-atomic crash between credit and idempotency record
+
+    `tx_signature` is the primary key — the unique constraint on insert
+    is the idempotency mechanism. Tx signatures are deterministic per
+    Solana transaction, so duplicate-claim attempts collide at the DB
+    level inside the atomic credit transaction.
+    """
+    __tablename__ = "ProcessedDeposit"
+
+    tx_signature: Mapped[str] = mapped_column("txSignature", String, primary_key=True)
+    user: Mapped[str] = mapped_column(String, nullable=False)
+    amount: Mapped[float] = mapped_column(Float, nullable=False)
+    mint: Mapped[str] = mapped_column(String, nullable=False)
+    sender: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        "createdAt", DateTime, nullable=False, server_default=func.now(),
+    )
+
+    __table_args__ = (
+        Index("ProcessedDeposit_user_idx", "user"),
+    )
