@@ -97,9 +97,6 @@ class Settings(BaseSettings):
     # Redis
     REDIS_URL: str = Field(default="redis://localhost:6379")
 
-    # Pricing microservice (not needed in Python backend — direct function calls)
-    PRICING_URL: str = Field(default="http://localhost:9000")
-
     # Funding-rate cap (basis points per hour, applied to strike). Resolved
     # per-env when left unset — see _FUNDING_CAP_BPS_* constants. Set
     # MAX_FUNDING_RATE_BPS_PER_HOUR explicitly to override.

@@ -505,6 +505,27 @@ class OptionsBook:
 
     # ── marks ──
 
+    def compute_live_mark_and_greeks(
+        self, pos: Any, spot: float | None,
+    ) -> tuple[float, Any] | None:
+        """Recompute mark + greeks for a position at the given spot, WITHOUT
+        persisting. Used by the WS broadcast loop to push live PnL/greeks
+        between mark-loop ticks (which run every 5s for funding TWAP /
+        risk persistence). Returns None on bad input or compute failure
+        — caller should fall back to the position's stored values.
+        """
+        if spot is None or spot <= 0:
+            return None
+        try:
+            ot = OptionType(pos.option_type)
+            sigma = self._current_sigma(pos.strike, spot)
+            mark, greeks = everlasting_price_and_greeks(
+                S=spot, K=pos.strike, sigma=sigma, r=self.r, f=self.f, option_type=ot,
+            )
+            return mark, greeks
+        except Exception:
+            return None
+
     async def update_marks(self, spot_prices: dict[str, float]) -> None:
         """Recompute marks + greeks for all open positions.
 

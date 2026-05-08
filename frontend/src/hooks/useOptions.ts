@@ -70,6 +70,32 @@ export function useOptions() {
     finally { setLoading(false); }
   }, []);
 
+  const precheckBatch = useCallback(async (params: {
+    user: string;
+    legs: Array<{
+      asset: string;
+      strike: number;
+      option_type: string;
+      is_long: boolean;
+      size: number;
+      order_type: OrderType;
+      duration: OrderDuration;
+      limit_price?: number;
+      stop_price?: number;
+    }>;
+  }) => {
+    setLoading(true); setError(null);
+    try {
+      return await fetchJSON<{
+        ok: boolean;
+        reason: string | null;
+        total_margin_required: number;
+        free_margin: number;
+      }>(`${API}/option/orders/precheck`, { method: 'POST', body: JSON.stringify(params) });
+    } catch (e: any) { setError(e.message); throw e; }
+    finally { setLoading(false); }
+  }, []);
+
   const getOrders = useCallback(async (user: string, status?: string) => {
     setLoading(true); setError(null);
     try {
@@ -101,6 +127,7 @@ export function useOptions() {
     openPosition,
     closePosition,
     submitOrder,
+    precheckBatch,
     getOrders,
     cancelOrder,
     analyzeStrategy,

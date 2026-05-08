@@ -483,6 +483,7 @@ export default function App() {
     getChain,
     closePosition,
     submitOrder,
+    precheckBatch,
     getOrders,
     cancelOrder,
     analyzeStrategy,
@@ -707,6 +708,49 @@ export default function App() {
       return;
     }
 
+    // Combined pre-trade margin / OI / delta check. Without this,
+    // a multi-leg strategy can have leg 1 fill (consuming margin),
+    // leg 2 reject for "insufficient margin", and the rollback path
+    // can't undo a filled leg — leaving an orphan position.
+    if (request.legs.length > 1) {
+      try {
+        const precheck = await precheckBatch({
+          user: wsUser,
+          legs: request.legs.map(leg => {
+            const isLong = leg.action.startsWith('Buy');
+            const singleLeg = false;
+            const limitPrice = request.orderType === 'market'
+              ? undefined
+              : singleLeg
+                ? request.limitPrice
+                : leg.limitPrice;
+            return {
+              asset,
+              strike: leg.strike,
+              option_type: leg.optionType,
+              is_long: isLong,
+              size: request.qty * leg.qty,
+              order_type: request.orderType,
+              duration: request.duration,
+              limit_price: limitPrice,
+              stop_price: request.stopPrice,
+            };
+          }),
+        });
+        if (precheck && !precheck.ok) {
+          const msg = `Cannot place strategy: ${precheck.reason ?? 'precheck failed'}`;
+          setOrderNotice(msg);
+          toast.error(msg);
+          return;
+        }
+      } catch (e: any) {
+        const msg = `Strategy precheck failed: ${e.message ?? 'unknown error'}`;
+        setOrderNotice(msg);
+        toast.error(msg);
+        return;
+      }
+    }
+
     const submittedOrders: OptionsOrder[] = [];
     let failureReason: string | null = null;
 
@@ -748,15 +792,24 @@ export default function App() {
       }
     }
 
-    // If any leg failed in a multi-leg strategy, cancel the ones that went through
+    // If any leg failed in a multi-leg strategy, cancel the ones that went through.
+    // Note: cancelOrder is a no-op on FILLED orders — count only legs whose final
+    // status is actually "cancelled" so the message doesn't lie about rollback.
     if (failureReason && submittedOrders.length > 0) {
       const cancelResults = await Promise.allSettled(
         submittedOrders.map(o => cancelOrder(o.id)),
       );
-      const cancelledCount = cancelResults.filter(r => r.status === 'fulfilled').length;
+      const cancelledCount = cancelResults.filter(r =>
+        r.status === 'fulfilled' && r.value != null && r.value.status === 'cancelled',
+      ).length;
+      const orphanCount = submittedOrders.length - cancelledCount;
+      const orphanWarning = orphanCount > 0
+        ? ` ${orphanCount} leg${orphanCount === 1 ? '' : 's'} already filled — close manually if unwanted.`
+        : '';
       const msg =
         `Leg failed: ${failureReason} ` +
-        `Rolled back ${cancelledCount}/${submittedOrders.length} submitted order${submittedOrders.length === 1 ? '' : 's'}.`;
+        `Rolled back ${cancelledCount}/${submittedOrders.length} submitted order${submittedOrders.length === 1 ? '' : 's'}.` +
+        orphanWarning;
       setOrderNotice(msg);
       toast.error(msg);
     } else if (failureReason) {
@@ -789,6 +842,7 @@ export default function App() {
     cancelOrder,
     getOrders,
     historyOrderStatusFilter,
+    precheckBatch,
     refreshChain,
     refreshPositions,
     submitOrder,

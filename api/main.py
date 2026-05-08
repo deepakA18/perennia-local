@@ -110,6 +110,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         _eng = _cae(_url, connect_args=_connect_args)
         async with _eng.begin() as _conn:
             await _conn.run_sync(Base.metadata.create_all)
+            # Seed the InsuranceFund singleton — risk loop reads it every
+            # tick. The Alembic migration seeds this row, but create_all
+            # only builds tables, so dev DBs would otherwise crash on
+            # startup. Idempotent: ON CONFLICT preserves any existing
+            # balance from prior runs.
+            from sqlalchemy import text as _text
+            await _conn.execute(_text(
+                'INSERT INTO "InsuranceFund" (id, balance) '
+                "VALUES ('singleton', 100000) "
+                'ON CONFLICT (id) DO NOTHING'
+            ))
         await _eng.dispose()
         logger.info("Database engine initialized, tables verified (DB_AUTO_CREATE=true)")
     else:
@@ -482,9 +493,9 @@ async def _record_funding_marks(comp: Components, spot_prices: dict[str, float])
 async def _external_vol_loop(comp: Components) -> None:
     """Fetch Deribit ATM IV every 30s to anchor our vol surface (Paradex-style)."""
     try:
-        from pricing.deribit_vol import fetch_deribit_iv
+        from exchange.deribit_vol import fetch_deribit_iv
     except ImportError:
-        logger.warning("[external_vol] pricing.deribit_vol not available — skipping external IV")
+        logger.warning("[external_vol] exchange.deribit_vol not available — skipping external IV")
         return
 
     while True:

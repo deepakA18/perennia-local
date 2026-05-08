@@ -53,6 +53,23 @@ class SubmitOrderBody(BaseModel):
     stop_price: float | None = None
 
 
+class PrecheckLeg(BaseModel):
+    asset: str = "BTC"
+    strike: float = Field(gt=0, le=10_000_000)
+    option_type: Literal["call", "put"]
+    is_long: bool = True
+    size: float = Field(gt=0, le=MAX_POSITION_SIZE)
+    order_type: Literal["market", "limit", "stop", "stop_limit"]
+    duration: Literal["GTC", "IOC", "FOK", "Day"] = "GTC"
+    limit_price: float | None = None
+    stop_price: float | None = None
+
+
+class PrecheckBatchBody(BaseModel):
+    user: str
+    legs: list[PrecheckLeg] = Field(min_length=1, max_length=20)
+
+
 # ── Chain helpers ──
 
 ChainPeriod = Literal["EV", "1D", "7D", "30D"]
@@ -392,6 +409,44 @@ async def submit_order(request: Request, body: SubmitOrderBody) -> Any:
         return serialize_order(order)
     except AuthError as e:
         return JSONResponse(status_code=e.status_code, content={"code": e.code, "message": str(e)})
+    except TradeError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "message": exc.detail})
+
+
+@router.post("/option/orders/precheck")
+async def precheck_orders(request: Request, body: PrecheckBatchBody) -> Any:
+    """Combined pre-trade margin / OI / delta check for a multi-leg
+    strategy. Frontend calls this before sequentially submitting legs;
+    rejecting here prevents the partial-fill orphan-position pattern
+    where leg 1 fills, leg 2 gets rejected for insufficient margin, and
+    the frontend's cancel-on-rollback no-ops against the filled leg.
+    """
+    comp = request.app.state.components
+
+    try:
+        user = (await require_authorized_user(request, body.user)) or body.user
+    except AuthError as e:
+        return JSONResponse(status_code=e.status_code, content={"code": e.code, "message": str(e)})
+
+    from engine.order_engine import OrderInput
+    legs = [
+        OrderInput(
+            user=user,
+            asset=leg.asset,
+            strike=leg.strike,
+            option_type=leg.option_type,
+            is_long=leg.is_long,
+            size=leg.size,
+            order_type=leg.order_type,
+            duration=leg.duration,
+            limit_price=leg.limit_price,
+            stop_price=leg.stop_price,
+        )
+        for leg in body.legs
+    ]
+
+    try:
+        return await comp.order_engine.precheck_batch(user, legs)
     except TradeError as exc:
         return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "message": exc.detail})
 

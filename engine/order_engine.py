@@ -378,6 +378,151 @@ class OrderEngine:
         # Not marketable — leave as resting order
         return await state.get_order(order.id)
 
+    async def precheck_batch(
+        self, user: str, legs: list[OrderInput],
+    ) -> dict[str, Any]:
+        """Combined pre-trade check for a multi-leg strategy.
+
+        The single-leg `submit_order` path runs margin / OI / delta /
+        position-count gates per leg. Submitted sequentially, leg N+1
+        sees state already mutated by leg N — so a strategy that needs
+        $X combined can have leg 1 fill (taking the user under the
+        threshold) and leg 2 reject. Frontend rollback can't undo a
+        filled leg, leaving an orphan position.
+
+        This precheck runs all four gates against the COMBINED post-
+        state of all legs at once. Frontend calls it before submitting
+        any leg; if it fails, no leg is submitted.
+
+        Returns ok=False with a human-readable reason on the first gate
+        that fails. Not a transaction — `submit_order` still runs the
+        per-leg gates as a safety net for anything that races (vol
+        refresh, halt fires, account state shifts).
+        """
+        if not legs:
+            return {"ok": False, "reason": "no_legs",
+                    "total_margin_required": 0.0, "free_margin": 0.0}
+
+        for leg in legs:
+            leg.validate()
+
+        if self.risk_engine.is_halted:
+            return {"ok": False, "reason": "trading_halted",
+                    "total_margin_required": 0.0, "free_margin": 0.0}
+
+        await self.risk_engine.refresh_account_state(user, self.get_spot_prices())
+
+        from engine.state import AccountMarginState
+
+        account = await state.get_account(user)
+        if not account:
+            return {"ok": False, "reason": "account_not_found",
+                    "total_margin_required": 0.0, "free_margin": 0.0}
+
+        if account.margin_state == AccountMarginState.CLOSE_ONLY:
+            return {"ok": False, "reason": "close_only_freeze",
+                    "total_margin_required": 0.0, "free_margin": 0.0}
+        if account.margin_state in {
+            AccountMarginState.PARTIAL_LIQUIDATION,
+            AccountMarginState.FULL_LIQUIDATION_PENDING,
+            AccountMarginState.LIQUIDATED,
+        }:
+            return {"ok": False, "reason": "maintenance_breach",
+                    "total_margin_required": 0.0, "free_margin": 0.0}
+
+        max_size = self.risk_engine.effective_max_size_per_position
+        total_margin = 0.0
+        total_size = 0.0
+        delta_by_asset: dict[str, float] = {}
+
+        for leg in legs:
+            if leg.size > max_size:
+                return {
+                    "ok": False,
+                    "reason": f"Size {leg.size} exceeds max {max_size}",
+                    "total_margin_required": 0.0, "free_margin": 0.0,
+                }
+
+            live = await self._get_live_quote(leg.asset, leg.strike, leg.option_type)
+            if not live:
+                return {
+                    "ok": False,
+                    "reason": f"Live market data unavailable for {leg.asset} {leg.strike}{leg.option_type}",
+                    "total_margin_required": 0.0, "free_margin": 0.0,
+                }
+
+            effective = await self._get_effective_price(
+                leg.asset, leg.is_long, leg.size, live["quote"],
+            )
+            execution_reference = (
+                leg.limit_price
+                if leg.order_type in ("limit", "stop_limit") and leg.limit_price is not None
+                else (effective["effective_ask"] if leg.is_long else effective["effective_bid"])
+            )
+            leg_margin = self._margin_per_unit(
+                leg.is_long, live["quote"], execution_reference,
+            ) * leg.size
+            total_margin += leg_margin
+            total_size += leg.size
+
+            leg_delta = (1.0 if leg.is_long else -1.0) * live["quote"].greeks.delta * leg.size
+            delta_by_asset[leg.asset] = delta_by_asset.get(leg.asset, 0.0) + leg_delta
+
+        equity = await state.account_equity(user)
+        position_margin = await state.total_margin_locked(user=user)
+        order_margin_reserved = await state.total_order_margin_reserved(user)
+        free_margin = equity - position_margin - order_margin_reserved
+
+        if total_margin > free_margin:
+            return {
+                "ok": False,
+                "reason": (
+                    f"Insufficient margin for combined strategy: need "
+                    f"${total_margin:.2f}, have ${free_margin:.2f}"
+                ),
+                "total_margin_required": total_margin,
+                "free_margin": free_margin,
+            }
+
+        count = await state.position_count(user=user)
+        if count + len(legs) > self.risk_engine.config.max_positions_per_user:
+            return {
+                "ok": False,
+                "reason": (
+                    f"Adding {len(legs)} legs would exceed max positions "
+                    f"({self.risk_engine.config.max_positions_per_user}); have {count}"
+                ),
+                "total_margin_required": total_margin,
+                "free_margin": free_margin,
+            }
+
+        all_positions = await state.get_open_positions()
+        new_total_oi = sum(p.size for p in all_positions) + total_size
+        if new_total_oi > self.risk_engine.effective_max_total_oi:
+            return {
+                "ok": False,
+                "reason": "oi_breach",
+                "total_margin_required": total_margin,
+                "free_margin": free_margin,
+            }
+
+        for asset, delta_add in delta_by_asset.items():
+            current = await state.net_delta(asset)
+            if abs(current + delta_add) > self.risk_engine.effective_max_portfolio_delta:
+                return {
+                    "ok": False,
+                    "reason": "delta_breach",
+                    "total_margin_required": total_margin,
+                    "free_margin": free_margin,
+                }
+
+        return {
+            "ok": True,
+            "reason": None,
+            "total_margin_required": total_margin,
+            "free_margin": free_margin,
+        }
+
     async def evaluate_open_orders(self) -> list[Any]:
         if self.risk_engine.is_halted:
             return []

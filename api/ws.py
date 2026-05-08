@@ -1,10 +1,16 @@
 """
 WebSocket server — real-time streaming to frontend.
 
-Port of backend/src/ws.ts. Broadcasts every 5s:
+Port of backend/src/ws.ts. Broadcasts every 1s:
   quotes, positions, portfolio_greeks, hedge, spot, funding_countdown
 
 Supports user-scoped subscriptions with auth verification.
+
+Mark/greeks for the user's positions are recomputed on-the-fly per
+broadcast using the live spot — they don't wait on the 5s mark-
+persistence loop in api/main.py. That loop still runs at 5s for
+funding TWAP and risk-engine persistence; the WS just doesn't read
+its stale-by-up-to-5s output.
 """
 
 from __future__ import annotations
@@ -13,6 +19,7 @@ import asyncio
 import json
 import logging
 import time
+import types
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -34,7 +41,7 @@ from api.lib.serializers import (
 
 logger = logging.getLogger(__name__)
 
-BROADCAST_INTERVAL_S = 5.0
+BROADCAST_INTERVAL_S = 1.0
 
 
 class ConnectionState:
@@ -131,6 +138,58 @@ async def websocket_endpoint(ws: WebSocket, components: Any) -> None:
         logger.info("WS client disconnected. Total: %d", manager.size)
 
 
+def _serialize_position_live(pos: Any, spot: float | None, options_book: Any) -> dict[str, Any]:
+    """Serialize a position with mark + greeks recomputed at the live
+    spot. Falls back to the position's stored values if the live
+    compute fails (bad spot, vol-surface miss, etc.).
+    """
+    live = options_book.compute_live_mark_and_greeks(pos, spot)
+    if live is None:
+        return serialize_position(pos)
+    mark, greeks = live
+    shim = types.SimpleNamespace(
+        id=pos.id, user=pos.user, asset=pos.asset, strike=pos.strike,
+        option_type=pos.option_type, is_long=pos.is_long, size=pos.size,
+        entry_mark=pos.entry_mark, current_mark=mark, current_spot=spot,
+        margin_locked=pos.margin_locked, accumulated_funding=pos.accumulated_funding,
+        status=pos.status, delta=greeks.delta, gamma=greeks.gamma,
+        theta=greeks.theta, vega=greeks.vega, opened_at=pos.opened_at,
+    )
+    return serialize_position(shim)
+
+
+def _compute_portfolio_greeks_live(
+    positions: list[Any], spot_prices: dict[str, float], options_book: Any,
+) -> dict[str, Any]:
+    """Portfolio greeks at live spot. Mirrors options_book.get_portfolio_greeks
+    but uses freshly-computed greeks instead of pos.delta/gamma/theta/vega
+    which only persist on the 5s mark loop.
+    """
+    net_delta = 0.0
+    net_gamma = 0.0
+    net_theta = 0.0
+    net_vega = 0.0
+    for pos in positions:
+        sign = 1.0 if pos.is_long else -1.0
+        live = options_book.compute_live_mark_and_greeks(pos, spot_prices.get(pos.asset))
+        if live is None:
+            d, g, t, v = pos.delta, pos.gamma, pos.theta, pos.vega
+        else:
+            _mark, greeks = live
+            d, g, t, v = greeks.delta, greeks.gamma, greeks.theta, greeks.vega
+        net_delta += sign * d * pos.size
+        net_gamma += sign * g * pos.size
+        net_theta += sign * t * pos.size
+        net_vega += sign * v * pos.size
+    return {
+        "net_delta": round(net_delta, 6),
+        "net_gamma": round(net_gamma, 8),
+        "net_theta": round(net_theta, 4),
+        "net_vega": round(net_vega, 4),
+        "position_count": len(positions),
+    }
+
+
 async def start_broadcast_loop(components: Any) -> None:
     """Background task — broadcasts market data to all connected clients every 5s."""
     is_broadcasting = False
@@ -206,15 +265,17 @@ async def start_broadcast_loop(components: Any) -> None:
                     else:
                         try:
                             raw_positions = await state.get_open_positions(user=conn_state.user)
-                            positions = [serialize_position(p) for p in raw_positions]
+                            positions = [
+                                _serialize_position_live(p, spot_prices.get(p.asset), components.options_book)
+                                for p in raw_positions
+                            ]
 
                             raw_orders = await state.get_open_orders(user=conn_state.user)
                             orders = [serialize_order(o) for o in raw_orders]
 
-                            greeks = await components.options_book.get_portfolio_greeks(
-                                user=conn_state.user,
+                            portfolio_greeks = _compute_portfolio_greeks_live(
+                                raw_positions, spot_prices, components.options_book,
                             )
-                            portfolio_greeks = greeks
                         except Exception:
                             pass
 

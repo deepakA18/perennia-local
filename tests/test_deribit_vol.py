@@ -1,4 +1,4 @@
-"""First-pass tests for pricing/deribit_vol.py.
+"""First-pass tests for exchange/deribit_vol.py.
 
 This module had zero test coverage before the audit. Tests cover the
 audit fixes + the existing pure-parsing logic that the rewrite separated
@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from pricing.deribit_vol import (
+from exchange.deribit_vol import (
     MIN_INSTRUMENTS_PER_EXPIRY,
     MIN_STRIKES,
     ExternalIV,
@@ -294,7 +294,7 @@ class TestFetchRetryBehavior:
             called.append(asset)
             return None
 
-        monkeypatch.setattr("pricing.deribit_vol._fetch_deribit_iv_once", stub)
+        monkeypatch.setattr("exchange.deribit_vol._fetch_deribit_iv_once", stub)
         result = await fetch_deribit_iv("DOGE")  # not in ASSET_TO_CURRENCY
         assert result is None
         assert called == [], "Unknown asset should short-circuit before any HTTP."
@@ -308,7 +308,7 @@ class TestFetchRetryBehavior:
             attempts["n"] += 1
             return ok
 
-        monkeypatch.setattr("pricing.deribit_vol._fetch_deribit_iv_once", stub)
+        monkeypatch.setattr("exchange.deribit_vol._fetch_deribit_iv_once", stub)
         result = await fetch_deribit_iv("BTC")
         assert result is ok
         assert attempts["n"] == 1
@@ -318,7 +318,7 @@ class TestFetchRetryBehavior:
         """Transient TimeoutException should be retried up to _MAX_RETRIES."""
         # Make sleep instant so the test is fast.
         monkeypatch.setattr(
-            "pricing.deribit_vol.asyncio.sleep", AsyncMock(),
+            "exchange.deribit_vol.asyncio.sleep", AsyncMock(),
         )
         attempts = {"n": 0}
 
@@ -326,7 +326,7 @@ class TestFetchRetryBehavior:
             attempts["n"] += 1
             raise httpx.TimeoutException("boom")
 
-        monkeypatch.setattr("pricing.deribit_vol._fetch_deribit_iv_once", stub)
+        monkeypatch.setattr("exchange.deribit_vol._fetch_deribit_iv_once", stub)
         result = await fetch_deribit_iv("BTC")
         assert result is None
         # _MAX_RETRIES is 3 — the loop tries 3 times before giving up.
@@ -337,7 +337,7 @@ class TestFetchRetryBehavior:
         """If the first 2 attempts fail with transient errors but the 3rd
         succeeds, we get the success value."""
         monkeypatch.setattr(
-            "pricing.deribit_vol.asyncio.sleep", AsyncMock(),
+            "exchange.deribit_vol.asyncio.sleep", AsyncMock(),
         )
         ok = ExternalIV(atm_iv=0.5, surface={100.0: 0.5}, updated_at=0.0, spot=100.0)
         attempts = {"n": 0}
@@ -348,7 +348,7 @@ class TestFetchRetryBehavior:
                 raise httpx.TimeoutException("transient")
             return ok
 
-        monkeypatch.setattr("pricing.deribit_vol._fetch_deribit_iv_once", stub)
+        monkeypatch.setattr("exchange.deribit_vol._fetch_deribit_iv_once", stub)
         result = await fetch_deribit_iv("BTC")
         assert result is ok
         assert attempts["n"] == 3
@@ -358,7 +358,7 @@ class TestFetchRetryBehavior:
         """Parse errors / programming bugs should NOT trigger retries —
         the same payload would just fail again."""
         monkeypatch.setattr(
-            "pricing.deribit_vol.asyncio.sleep", AsyncMock(),
+            "exchange.deribit_vol.asyncio.sleep", AsyncMock(),
         )
         attempts = {"n": 0}
 
@@ -366,7 +366,7 @@ class TestFetchRetryBehavior:
             attempts["n"] += 1
             raise ValueError("bad payload")
 
-        monkeypatch.setattr("pricing.deribit_vol._fetch_deribit_iv_once", stub)
+        monkeypatch.setattr("exchange.deribit_vol._fetch_deribit_iv_once", stub)
         result = await fetch_deribit_iv("BTC")
         assert result is None
         assert attempts["n"] == 1, "ValueError is non-retryable; should not retry."
@@ -376,7 +376,7 @@ class TestFetchRetryBehavior:
         """4xx/5xx (e.g. 429 rate-limit) surfaces via raise_for_status as
         HTTPStatusError. Retry classifies this as retryable."""
         monkeypatch.setattr(
-            "pricing.deribit_vol.asyncio.sleep", AsyncMock(),
+            "exchange.deribit_vol.asyncio.sleep", AsyncMock(),
         )
         attempts = {"n": 0}
 
@@ -390,7 +390,7 @@ class TestFetchRetryBehavior:
                 "rate limited", request=request, response=response,
             )
 
-        monkeypatch.setattr("pricing.deribit_vol._fetch_deribit_iv_once", stub)
+        monkeypatch.setattr("exchange.deribit_vol._fetch_deribit_iv_once", stub)
         await fetch_deribit_iv("BTC")
         assert attempts["n"] == 3  # all retries consumed
 
@@ -436,7 +436,7 @@ class TestRetryExhaustedLogIncludesType:
         import logging as _logging
 
         monkeypatch.setattr(
-            "pricing.deribit_vol.asyncio.sleep", AsyncMock(),
+            "exchange.deribit_vol.asyncio.sleep", AsyncMock(),
         )
 
         request = httpx.Request("GET", "https://example.com")
@@ -447,9 +447,9 @@ class TestRetryExhaustedLogIncludesType:
                 "rate limited", request=request, response=response,
             )
 
-        monkeypatch.setattr("pricing.deribit_vol._fetch_deribit_iv_once", stub)
+        monkeypatch.setattr("exchange.deribit_vol._fetch_deribit_iv_once", stub)
 
-        with caplog.at_level(_logging.WARNING, logger="pricing.deribit_vol"):
+        with caplog.at_level(_logging.WARNING, logger="exchange.deribit_vol"):
             result = await fetch_deribit_iv("BTC")
 
         assert result is None
@@ -470,9 +470,9 @@ class TestRetryExhaustedLogIncludesType:
         async def stub(asset, currency):
             raise ValueError("bad payload")
 
-        monkeypatch.setattr("pricing.deribit_vol._fetch_deribit_iv_once", stub)
+        monkeypatch.setattr("exchange.deribit_vol._fetch_deribit_iv_once", stub)
 
-        with caplog.at_level(_logging.WARNING, logger="pricing.deribit_vol"):
+        with caplog.at_level(_logging.WARNING, logger="exchange.deribit_vol"):
             await fetch_deribit_iv("BTC")
 
         joined = " ".join(rec.getMessage() for rec in caplog.records)
