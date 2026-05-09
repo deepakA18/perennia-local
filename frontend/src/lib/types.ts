@@ -250,15 +250,25 @@ export interface OrderbookData {
   asks: [number, number][];
 }
 
+export interface WSBalance {
+  cashBalance: number;
+  equity: number;
+  marginLocked: number;
+  withdrawable: number;
+  marginState: string;
+}
+
 export interface WSUpdate {
   type: string;
   timestamp: number;
   spot: Record<string, number>;
-  quotes: OptionQuote[];
   portfolio_greeks: PortfolioGreeks;
   // Python WS currently emits asset-keyed map; legacy emits a single hedge object.
   hedge: HedgeStatus | Record<string, HedgeStatus> | null;
   funding_countdown: number;
   positions: Position[];
   orders: OptionsOrder[];
+  balance: WSBalance | null;
+  is_halted: boolean;
+  halt_reasons: string[];
 }

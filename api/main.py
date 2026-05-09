@@ -235,6 +235,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         tasks.append(asyncio.create_task(_funding_loop(comp)))
         tasks.append(asyncio.create_task(_hedge_loop(comp)))
         tasks.append(asyncio.create_task(_risk_loop(comp)))
+        tasks.append(asyncio.create_task(_order_eval_loop(comp)))
         tasks.append(asyncio.create_task(ws_module.start_broadcast_loop(comp)))
         tasks.append(asyncio.create_task(_external_vol_loop(comp)))
 
@@ -475,6 +476,33 @@ async def _risk_loop(comp: Components) -> None:
         except Exception as exc:
             report_error(exc, component="mark+risk", operation="update_marks+check_all")
         await asyncio.sleep(5.0)
+
+
+async def _order_eval_loop(comp: Components) -> None:
+    """Drive resting / triggered / expired order transitions.
+
+    Without this, GTC limit orders that aren't immediately marketable
+    rest forever, stop and stop-limit orders never trigger when their
+    price is reached, and Day orders never expire at the boundary.
+    Cadence is independent of the 5s mark loop so trigger / fill
+    latency is bounded by the spot tick + 2s — close to what traders
+    expect from a limit/stop on a real exchange.
+    """
+    if comp.order_engine is None:
+        return
+    while True:
+        try:
+            if not comp.risk_engine.is_halted:
+                # Limit orders that became marketable since last tick.
+                await comp.order_engine.evaluate_open_orders()
+                # Stop / stop-limit triggers.
+                await comp.order_engine.evaluate_stop_orders()
+            # Expirations run regardless of halt state — the boundary
+            # passes whether trading is open or not.
+            await comp.order_engine.expire_orders()
+        except Exception as exc:
+            report_error(exc, component="order-engine", operation="evaluate+expire")
+        await asyncio.sleep(2.0)
 
 
 async def _record_funding_marks(comp: Components, spot_prices: dict[str, float]) -> None:

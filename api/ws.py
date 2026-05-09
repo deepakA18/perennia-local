@@ -36,7 +36,6 @@ from api.lib.serializers import (
     serialize_hedge_status,
     serialize_order,
     serialize_position,
-    serialize_quote,
 )
 
 logger = logging.getLogger(__name__)
@@ -138,6 +137,45 @@ async def websocket_endpoint(ws: WebSocket, components: Any) -> None:
         logger.info("WS client disconnected. Total: %d", manager.size)
 
 
+async def _compute_live_balance(
+    user: str, raw_positions: list[Any], spot_prices: dict[str, float], options_book: Any,
+) -> dict[str, Any] | None:
+    """Cash / equity / margin / withdrawable computed against live marks.
+
+    Mirrors `state.account_equity` + `state.get_withdrawable`, but
+    overlays each position's mark with the live recompute so equity
+    ticks at WS broadcast cadence (1s) instead of the 5s mark-loop
+    persistence cadence. margin_locked still comes from the DB
+    (owned by RiskEngine.refresh_account_state, persisted every 5s) —
+    short-side margin is portfolio-spread-apportioned and not safely
+    recomputable here without rerunning the whole risk engine.
+    """
+    account = await state.get_account_if_exists(user)
+    if account is None:
+        return None
+    cash = account.cash_balance
+
+    live_equity = cash
+    for pos in raw_positions:
+        spot = spot_prices.get(pos.asset)
+        live = options_book.compute_live_mark_and_greeks(pos, spot)
+        mark = live[0] if live is not None else pos.current_mark
+        sign = 1.0 if pos.is_long else -1.0
+        live_equity += sign * mark * pos.size - pos.accumulated_funding
+
+    margin_locked = await state.total_margin_locked(user=user)
+    order_margin = await state.total_order_margin_reserved(user)
+    withdrawable = max(0.0, live_equity - margin_locked - order_margin)
+
+    return {
+        "cashBalance": round(cash, 6),
+        "equity": round(live_equity, 6),
+        "marginLocked": round(margin_locked, 6),
+        "withdrawable": round(withdrawable, 6),
+        "marginState": account.margin_state,
+    }
+
+
 def _serialize_position_live(pos: Any, spot: float | None, options_book: Any) -> dict[str, Any]:
     """Serialize a position with mark + greeks recomputed at the live
     spot. Falls back to the position's stored values if the live
@@ -204,25 +242,16 @@ async def start_broadcast_loop(components: Any) -> None:
         try:
             spot_prices = components.get_spot_prices()
 
-            # Build quotes
-            quotes: list[dict[str, Any]] = []
-            vol = components.get_vol("BTC")
-            btc_spot = spot_prices.get("BTC")
-            if btc_spot and vol:
-                try:
-                    chain = components.quote_engine.quote_chain("BTC", btc_spot)
-                    oi_map = await state.get_oi_by_strike("BTC")
-                    volume_map = await state.get_volume_24h_by_strike("BTC")
-                    quotes = [
-                        serialize_quote(
-                            q,
-                            open_interest=oi_map.get(f"{q.strike}:{q.option_type}", 0),
-                            volume_24h=volume_map.get(f"{q.strike}:{q.option_type}", 0),
-                        )
-                        for q in chain
-                    ]
-                except Exception as e:
-                    logger.warning("WS broadcast: quote error: %s", e)
+            # Halt state — pushed every tick so the UI can render a banner
+            # the moment the vol-circuit arms. Without this the user sees
+            # silent 503s from order submission instead of an explicit
+            # "Trading Halted" indicator.
+            risk_engine = components.risk_engine
+            is_halted = bool(getattr(risk_engine, "is_halted", False))
+            halt_reasons = [
+                r.value if hasattr(r, "value") else str(r)
+                for r in getattr(risk_engine, "halt_reasons", [])
+            ]
 
             # Hedge status — iterate all assets with open positions
             hedge: dict[str, Any] = {}
@@ -255,6 +284,7 @@ async def start_broadcast_loop(components: Any) -> None:
                     "net_delta": 0, "net_gamma": 0, "net_theta": 0, "net_vega": 0,
                     "position_count": 0,
                 }
+                balance: dict[str, Any] | None = None
 
                 if conn_state.user:
                     cached = scoped_cache.get(conn_state.user)
@@ -262,6 +292,7 @@ async def start_broadcast_loop(components: Any) -> None:
                         positions = cached["positions"]
                         orders = cached["orders"]
                         portfolio_greeks = cached["portfolio_greeks"]
+                        balance = cached["balance"]
                     else:
                         try:
                             raw_positions = await state.get_open_positions(user=conn_state.user)
@@ -276,6 +307,10 @@ async def start_broadcast_loop(components: Any) -> None:
                             portfolio_greeks = _compute_portfolio_greeks_live(
                                 raw_positions, spot_prices, components.options_book,
                             )
+
+                            balance = await _compute_live_balance(
+                                conn_state.user, raw_positions, spot_prices, components.options_book,
+                            )
                         except Exception:
                             pass
 
@@ -283,6 +318,7 @@ async def start_broadcast_loop(components: Any) -> None:
                             "positions": positions,
                             "orders": orders,
                             "portfolio_greeks": portfolio_greeks,
+                            "balance": balance,
                         }
 
                 try:
@@ -290,12 +326,14 @@ async def start_broadcast_loop(components: Any) -> None:
                         "type": "update",
                         "timestamp": time.time(),
                         "spot": spot_prices,
-                        "quotes": quotes,
                         "portfolio_greeks": portfolio_greeks,
                         "hedge": hedge,
                         "funding_countdown": funding_countdown,
                         "positions": positions,
                         "orders": orders,
+                        "balance": balance,
+                        "is_halted": is_halted,
+                        "halt_reasons": halt_reasons,
                     })
                 except Exception:
                     # One bad socket shouldn't kill broadcast for others

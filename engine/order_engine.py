@@ -24,14 +24,26 @@ logger = logging.getLogger(__name__)
 EPSILON = 1e-8
 
 
+def _utc_now_naive() -> datetime:
+    """Current UTC time as a naive datetime — matches the TIMESTAMP
+    WITHOUT TIME ZONE columns the engine writes to. See `_next_utc_midnight`
+    docstring for the full rationale.
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _next_utc_midnight() -> datetime:
-    """Return the next UTC midnight after the current moment.
-    Uses timedelta so month-end days (31st), year-end (Dec 31), and leap years
-    all wrap correctly. The previous version used now.replace(day=now.day+1)
-    which raises ValueError on day=32.
+    """Return the next UTC midnight after the current moment, as a naive
+    datetime. The DB columns this feeds (`expires_at`, `triggered_at`)
+    are TIMESTAMP WITHOUT TIME ZONE — handing asyncpg a tz-aware value
+    raises DataError. We treat all stored timestamps as implicit UTC,
+    matching the convention used elsewhere by `func.now()`.
+
+    Uses timedelta so month-end days (31st), year-end (Dec 31), and leap
+    years all wrap correctly.
     """
     now = datetime.now(timezone.utc)
-    today_midnight = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+    today_midnight = datetime(now.year, now.month, now.day)
     return today_midnight + timedelta(days=1)
 
 
@@ -627,7 +639,7 @@ class OrderEngine:
                         "hedge_cost_total": effective["hedge_estimate"]["total_cost"],
                         "final_status": state.OptionsOrderStatus.FILLED,
                     })
-                    await state.update_order(order.id, {"triggered_at": datetime.now(timezone.utc)})
+                    await state.update_order(order.id, {"triggered_at": _utc_now_naive()})
                     results.append(updated)
                     hedge_assets.add(order.asset)
                 except TradeError as e:
@@ -639,7 +651,7 @@ class OrderEngine:
             # Stop-limit: trigger, then evaluate as limit
             triggered_order = await state.update_order(order.id, {
                 "status": state.OptionsOrderStatus.OPEN,
-                "triggered_at": datetime.now(timezone.utc),
+                "triggered_at": _utc_now_naive(),
             })
             results.append(triggered_order)
 

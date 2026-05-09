@@ -443,7 +443,7 @@ export default function App() {
   // Account balance state — populated after wsUser is defined below
   const { getBalance } = useCollateral();
   const { mint: usdpMint } = useWalletBalance(masterWallet ?? null);
-  const [accountBalance, setAccountBalance] = useState<{ cashBalance: number; equity: number; marginLocked: number; withdrawable: number } | null>(null);
+  const [accountBalance, setAccountBalance] = useState<{ cashBalance: number; equity: number; marginLocked: number; withdrawable: number; marginState?: string } | null>(null);
 
   const [viewportW, setViewportW] = useState(
     typeof window !== 'undefined' ? window.innerWidth : 1280,
@@ -466,17 +466,16 @@ export default function App() {
   const wsUser = agentWallet || anonId;
   const walletConnected = !!(masterWallet || agentWallet);
 
-  // Poll account balance every 10s so the trade page balance strip stays current
+  // One-shot fetch on mount; subsequent updates come from the WS broadcast.
   const refreshBalance = useCallback(async () => {
     const b = await getBalance(wsUser);
-    if (b) setAccountBalance({ cashBalance: b.cashBalance, equity: b.equity, marginLocked: b.marginLocked, withdrawable: b.withdrawable });
+    if (b) setAccountBalance({ cashBalance: b.cashBalance, equity: b.equity, marginLocked: b.marginLocked, withdrawable: b.withdrawable, marginState: b.marginState });
   }, [wsUser, getBalance]);
 
+  // One-shot fetch on mount / user change. Subsequent updates come from
+  // the WS broadcast (balance is included in every per-user payload at
+  // 1s cadence) — polling is unnecessary and would only race the WS.
   useEffect(() => { void refreshBalance(); }, [refreshBalance]);
-  useEffect(() => {
-    const t = window.setInterval(() => { void refreshBalance(); }, 10_000);
-    return () => window.clearInterval(t);
-  }, [refreshBalance]);
 
   const { data: ws, connected: wsConnected } = useWebSocket(wsUser);
   const {
@@ -539,14 +538,23 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize);
   });
 
-  /* WS updates — consume quotes from WS to reduce REST polling */
+  /* WS updates — consume per-user data from WS so the UI ticks at 1s
+   * without REST polling. Chain quotes still come from REST (respects
+   * user's strike count / period filters that the WS doesn't know). */
   useEffect(() => {
     if (!ws) return;
-    // WS quotes are broadcast with fixed 11 strikes — don't use them for the chain
-    // (chain uses REST which respects the user's strike count / period filters)
     if (ws.positions) setPositions(ws.positions);
     if (ws.orders) setOrders(ws.orders);
     if (ws.portfolio_greeks) setGreeks(ws.portfolio_greeks);
+    if (ws.balance) {
+      setAccountBalance({
+        cashBalance: ws.balance.cashBalance,
+        equity: ws.balance.equity,
+        marginLocked: ws.balance.marginLocked,
+        withdrawable: ws.balance.withdrawable,
+        marginState: ws.balance.marginState,
+      });
+    }
 
     // WS compatibility: backend may send either a single hedge object
     // or an asset-keyed hedge map, e.g. { BTC: {...}, ETH: {...} }.
@@ -639,11 +647,14 @@ export default function App() {
     void refreshChain(true);
   }, [refreshChain]);
 
-  /* Keep chain fresh — REST is the source of truth for quotes (respects user filters) */
+  /* Keep chain fresh — REST is the source of truth for quotes (respects user
+   * filters). 1s cadence gives the trader a chain that ticks with spot;
+   * each chain query is in-memory + 2 cheap DB lookups so the cost is
+   * negligible at testnet scale. */
   useEffect(() => {
     const timer = window.setInterval(() => {
       void refreshChain();
-    }, 5_000);
+    }, 1_000);
     return () => window.clearInterval(timer);
   }, [refreshChain]);
 
@@ -1053,6 +1064,24 @@ export default function App() {
           padding: '3px 14px', fontSize: 11, color: '#ffa000', flexShrink: 0, letterSpacing: '0.05em',
         }}>
           ⚠ Connecting to live data… prices may be stale
+        </div>
+      )}
+
+      {ws?.is_halted && (
+        <div style={{
+          background: 'rgba(255,99,120,0.10)', borderBottom: '1px solid rgba(255,99,120,0.32)',
+          padding: '4px 14px', fontSize: 11, color: '#ff6378', flexShrink: 0, letterSpacing: '0.05em',
+        }}>
+          ⛔ Trading halted{ws.halt_reasons?.length ? ` — ${ws.halt_reasons.join(', ')}` : ''}. New orders will be rejected until the circuit clears.
+        </div>
+      )}
+
+      {accountBalance?.marginState && accountBalance.marginState !== 'normal' && (
+        <div style={{
+          background: 'rgba(255,160,0,0.08)', borderBottom: '1px solid rgba(255,160,0,0.24)',
+          padding: '4px 14px', fontSize: 11, color: '#ffa000', flexShrink: 0, letterSpacing: '0.05em',
+        }}>
+          ⚠ Account state: {accountBalance.marginState.toUpperCase().replace(/_/g, ' ')} — only close-only orders accepted.
         </div>
       )}
 

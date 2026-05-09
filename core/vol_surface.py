@@ -237,6 +237,15 @@ class VolSurface:
     _external_updated_at: float = field(init=False, default=0.0)
     _external_stale_seconds: float = field(init=False, default=120.0)  # stale after 2 min
 
+    # Rate-limit the source-divergence warning. Without this, a 1Hz
+    # chain refresh × ~40 quotes per refresh (call + put × ~20 strikes)
+    # generates 40 identical warnings/sec when the smile model
+    # saturates against external — drowning genuinely useful log lines.
+    # Map: strike → last-warn-timestamp. Warn at most once per strike
+    # per _divergence_warn_cooldown_sec.
+    _divergence_warn_last: dict[float, float] = field(init=False, default_factory=dict)
+    _divergence_warn_cooldown_sec: float = field(init=False, default=60.0)
+
     @classmethod
     def from_config(cls, config: "VolSurfaceConfig") -> "VolSurface":
         """Construct a VolSurface from a per-asset config.
@@ -376,14 +385,19 @@ class VolSurface:
         )
 
         # Visibility: warn when external was outside the sanity band.
+        # Rate-limited per strike — see _divergence_warn_last docstring.
         if internal > 0.0:
             ratio = external / internal
             if ratio > self.max_ratio or ratio < 1.0 / self.max_ratio:
-                logger.warning(
-                    "Vol source divergence at K=%.2f spot=%.2f: "
-                    "internal=%.4f external=%.4f ratio=%.2f (clamped at max_ratio=%.2f)",
-                    strike, spot, internal, external, ratio, self.max_ratio,
-                )
+                now = time.time()
+                last = self._divergence_warn_last.get(strike, 0.0)
+                if now - last >= self._divergence_warn_cooldown_sec:
+                    self._divergence_warn_last[strike] = now
+                    logger.warning(
+                        "Vol source divergence at K=%.2f spot=%.2f: "
+                        "internal=%.4f external=%.4f ratio=%.2f (clamped at max_ratio=%.2f)",
+                        strike, spot, internal, external, ratio, self.max_ratio,
+                    )
 
         return max(0.10, min(1.5, mark_iv))
 

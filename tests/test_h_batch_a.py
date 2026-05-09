@@ -159,7 +159,10 @@ class TestNextUtcMidnight:
         monkeypatch.setattr(oe, "datetime", FakeDatetime)
 
         result = oe._next_utc_midnight()
-        assert result == datetime(2026, 5, 16, 0, 0, 0, tzinfo=timezone.utc)
+        # Naive datetime — the DB columns are TIMESTAMP WITHOUT TIME ZONE,
+        # so passing tz-aware would raise asyncpg DataError on insert.
+        assert result == datetime(2026, 5, 16, 0, 0, 0)
+        assert result.tzinfo is None
 
     def test_january_31_rolls_to_february(self, monkeypatch):
         from engine import order_engine as oe
@@ -173,7 +176,8 @@ class TestNextUtcMidnight:
 
         # Pre-fix: would raise ValueError(day=32).
         result = oe._next_utc_midnight()
-        assert result == datetime(2026, 2, 1, 0, 0, 0, tzinfo=timezone.utc)
+        assert result == datetime(2026, 2, 1, 0, 0, 0)
+        assert result.tzinfo is None
 
     def test_february_28_non_leap_year_rolls_to_march(self, monkeypatch):
         from engine import order_engine as oe
@@ -186,7 +190,8 @@ class TestNextUtcMidnight:
         monkeypatch.setattr(oe, "datetime", FakeDatetime)
 
         result = oe._next_utc_midnight()
-        assert result == datetime(2026, 3, 1, 0, 0, 0, tzinfo=timezone.utc)
+        assert result == datetime(2026, 3, 1, 0, 0, 0)
+        assert result.tzinfo is None
 
     def test_february_29_leap_year_rolls_to_march(self, monkeypatch):
         from engine import order_engine as oe
@@ -199,7 +204,8 @@ class TestNextUtcMidnight:
         monkeypatch.setattr(oe, "datetime", FakeDatetime)
 
         result = oe._next_utc_midnight()
-        assert result == datetime(2024, 3, 1, 0, 0, 0, tzinfo=timezone.utc)
+        assert result == datetime(2024, 3, 1, 0, 0, 0)
+        assert result.tzinfo is None
 
     def test_december_31_rolls_to_next_year(self, monkeypatch):
         from engine import order_engine as oe
@@ -212,4 +218,5 @@ class TestNextUtcMidnight:
         monkeypatch.setattr(oe, "datetime", FakeDatetime)
 
         result = oe._next_utc_midnight()
-        assert result == datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        assert result == datetime(2027, 1, 1, 0, 0, 0)
+        assert result.tzinfo is None
