@@ -309,3 +309,61 @@ def _iv_bisection(
     if final_diff > tol * 100.0:
         return None
     return mid
+
+
+# ── Optional: Rust kernel override (Phase 1 of Rust migration) ──
+# When PERENNIA_USE_RUST_MATH=1, redefine the public functions to delegate
+# to the perennia_math native extension. Python reads top-to-bottom, so these
+# definitions override the pure-Python ones above.
+import os as _os
+
+_USE_RUST = False  # set True after successful import below; tests read this
+
+if _os.environ.get("PERENNIA_USE_RUST_MATH") == "1":
+    try:
+        from perennia_math import (  # type: ignore[import-not-found]
+            bs_price as _rust_bs_price,
+            bs_greeks as _rust_bs_greeks,
+            implied_vol as _rust_iv,
+        )
+        from core.types import Greeks as _Greeks, OptionType as _OT
+
+        def bs_price(S, K, T, sigma, r=0.0, option_type=_OT.CALL):  # type: ignore[no-redef]
+            ot = "call" if option_type == _OT.CALL else "put"
+            return _rust_bs_price(S, K, T, sigma, r, option_type=ot)
+
+        def bs_greeks(S, K, T, sigma, r=0.0, option_type=_OT.CALL):  # type: ignore[no-redef]
+            ot = "call" if option_type == _OT.CALL else "put"
+            d, g, t_, v, ro = _rust_bs_greeks(S, K, T, sigma, r, option_type=ot)
+            return _Greeks(delta=d, gamma=g, theta=t_, vega=v, rho=ro)
+
+        def implied_vol(price, S, K, T, r=0.0, option_type=_OT.CALL,  # type: ignore[no-redef]
+                        initial_guess=0.5, tol=1e-8, max_iter=100):
+            ot = "call" if option_type == _OT.CALL else "put"
+            return _rust_iv(price, S, K, T, r, option_type=ot, initial_guess=initial_guess)
+
+        # bs_delta / bs_gamma / bs_theta / bs_vega / bs_rho — preserve individual
+        # entry points by routing through bs_greeks (single Rust call, fields plucked).
+        def bs_delta(S, K, T, sigma, r=0.0, option_type=_OT.CALL):  # type: ignore[no-redef]
+            return bs_greeks(S, K, T, sigma, r, option_type).delta
+
+        def bs_gamma(S, K, T, sigma, r=0.0):  # type: ignore[no-redef]
+            return bs_greeks(S, K, T, sigma, r, _OT.CALL).gamma
+
+        def bs_theta(S, K, T, sigma, r=0.0, option_type=_OT.CALL):  # type: ignore[no-redef]
+            return bs_greeks(S, K, T, sigma, r, option_type).theta
+
+        def bs_vega(S, K, T, sigma, r=0.0):  # type: ignore[no-redef]
+            return bs_greeks(S, K, T, sigma, r, _OT.CALL).vega
+
+        def bs_rho(S, K, T, sigma, r=0.0, option_type=_OT.CALL):  # type: ignore[no-redef]
+            return bs_greeks(S, K, T, sigma, r, option_type).rho
+
+        _USE_RUST = True
+        import logging as _logging
+        _logging.getLogger(__name__).info("perennia_math: rust kernel active (black_scholes)")
+    except ImportError:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "PERENNIA_USE_RUST_MATH=1 set but perennia_math import failed; using python path"
+        )

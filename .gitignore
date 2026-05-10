@@ -50,3 +50,8 @@ pgdata/
 
 # Legacy TS backend — kept on disk for reference, not versioned
 archive/
+
+# Rust / maturin build artifacts
+perennia_math/target/
+*.so
+*.whl

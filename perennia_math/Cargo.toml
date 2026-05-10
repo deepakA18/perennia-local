@@ -1,0 +1,48 @@
+[package]
+name = "perennia_math"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[lib]
+name = "perennia_math"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# When building as a Python extension module (cdylib), enable PyO3's
+# extension-module feature which links against libpython.
+# Benchmarks and downstream Rust callers use the rlib without this flag.
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.22", features = ["abi3-py311"] }
+rayon = "1.10"
+libm = "0.2"
+
+[dev-dependencies]
+proptest = "1.5"
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+
+[[bench]]
+name = "bs"
+harness = false
+
+[[bench]]
+name = "everlasting"
+harness = false
+
+[[bench]]
+name = "margin"
+harness = false

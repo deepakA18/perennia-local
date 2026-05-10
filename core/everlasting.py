@@ -222,3 +222,54 @@ def gamma_scalping_breakeven(
     if sigma_sq < 0:
         return 0.0
     return math.sqrt(sigma_sq)
+
+
+# ── Optional: Rust kernel override ──
+import os as _os
+
+_USE_RUST = False
+
+if _os.environ.get("PERENNIA_USE_RUST_MATH") == "1":
+    try:
+        from perennia_math import (  # type: ignore[import-not-found]
+            everlasting_price as _rust_ev_price,
+            everlasting_greeks as _rust_ev_greeks,
+            everlasting_price_and_greeks as _rust_ev_pg,
+            funding_rate as _rust_fr,
+        )
+        from core.types import Greeks as _Greeks, OptionType as _OT
+
+        def everlasting_price(S, K, sigma, r=0.0, f=None, option_type=_OT.CALL, n_terms=50):  # type: ignore[no-redef]
+            ot = "call" if option_type == _OT.CALL else "put"
+            f = f if f is not None else 1.0 / 8760.0
+            return _rust_ev_price(S, K, sigma, r, f, option_type=ot, n_terms=n_terms)
+
+        def everlasting_greeks(S, K, sigma, r=0.0, f=None, option_type=_OT.CALL, n_terms=50):  # type: ignore[no-redef]
+            ot = "call" if option_type == _OT.CALL else "put"
+            f = f if f is not None else 1.0 / 8760.0
+            d, g, t_, v, ro = _rust_ev_greeks(S, K, sigma, r, f, option_type=ot, n_terms=n_terms)
+            return _Greeks(delta=d, gamma=g, theta=t_, vega=v, rho=ro)
+
+        def everlasting_price_and_greeks(S, K, sigma, r=0.0, f=None, option_type=_OT.CALL, n_terms=50):  # type: ignore[no-redef]
+            ot = "call" if option_type == _OT.CALL else "put"
+            f = f if f is not None else 1.0 / 8760.0
+            p, (d, g, t_, v, ro) = _rust_ev_pg(S, K, sigma, r, f, option_type=ot, n_terms=n_terms)
+            return p, _Greeks(delta=d, gamma=g, theta=t_, vega=v, rho=ro)
+
+        def funding_rate(mark, S, K, option_type=_OT.CALL):  # type: ignore[no-redef]
+            ot = "call" if option_type == _OT.CALL else "put"
+            try:
+                bps = float(_os.environ.get("MAX_FUNDING_RATE_BPS_PER_HOUR", "50"))
+            except ValueError:
+                bps = 50.0
+            max_rate = max(0.0, bps) / 10_000.0
+            return _rust_fr(mark, S, K, option_type=ot, max_rate_per_hour=max_rate)
+
+        _USE_RUST = True
+        import logging as _logging
+        _logging.getLogger(__name__).info("perennia_math: rust kernel active (everlasting)")
+    except ImportError:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "PERENNIA_USE_RUST_MATH=1 set but perennia_math import failed; using python path"
+        )

@@ -8,6 +8,7 @@ Updates every tick (1 second on Pacifica).
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import Callable
 
@@ -219,9 +220,50 @@ class QuoteEngine:
         """Generate a single option quote with greeks and margin."""
         sigma = self._resolve_vol_surface(asset).get_vol(strike, spot)
 
+        # Shadow mode: when env var is set AND rust math is active, compute
+        # via BOTH impls and log disagreements > 1e-10. Used during staging
+        # soak (spec migration step 2). NOT for production use — module reload
+        # mid-call is fragile; refactor before promoting permanently.
+        _shadow = (
+            os.environ.get("PERENNIA_QUOTE_SHADOW") == "1"
+            and os.environ.get("PERENNIA_USE_RUST_MATH") == "1"
+        )
+
         price, greeks = everlasting_price_and_greeks(
             S=spot, K=strike, sigma=sigma, r=self.r, f=self.f, option_type=option_type,
         )
+
+        if _shadow:
+            try:
+                import importlib
+                from core import everlasting as _ev_module
+
+                _orig_flag = os.environ.pop("PERENNIA_USE_RUST_MATH", None)
+                try:
+                    _py_mod = importlib.reload(_ev_module)
+                    py_price, py_greeks = _py_mod.everlasting_price_and_greeks(
+                        S=spot, K=strike, sigma=sigma, r=self.r, f=self.f,
+                        option_type=option_type,
+                    )
+                finally:
+                    if _orig_flag is not None:
+                        os.environ["PERENNIA_USE_RUST_MATH"] = _orig_flag
+                    importlib.reload(_ev_module)
+
+                _diff_p = abs(price - py_price)
+                _diff_d = abs(greeks.delta - py_greeks.delta)
+                if _diff_p > 1e-10 or _diff_d > 1e-10:
+                    logger.warning(
+                        "shadow_disagreement asset=%s strike=%s type=%s "
+                        "price_diff=%.3e delta_diff=%.3e rust=%.6f py=%.6f",
+                        asset, strike, option_type.value, _diff_p, _diff_d,
+                        price, py_price,
+                    )
+            except Exception as _shadow_exc:
+                logger.warning(
+                    "shadow_mode_failure asset=%s strike=%s err=%s",
+                    asset, strike, _shadow_exc,
+                )
 
         if price <= 0:
             return OptionQuote(

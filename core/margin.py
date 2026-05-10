@@ -289,3 +289,67 @@ def liquidation_price(
         return None  # no liquidation in range
 
     return liq_price
+
+
+# ── Optional: Rust kernel override ──
+import os as _os
+
+_USE_RUST = False
+
+if _os.environ.get("PERENNIA_USE_RUST_MATH") == "1":
+    try:
+        from perennia_math import (  # type: ignore[import-not-found]
+            compute_position_margin as _rust_pos_margin,
+            compute_spread_margin as _rust_spread_margin,
+            liquidation_price as _rust_liq_price,
+        )
+        from core.types import OptionType as _OT, Side as _Side
+
+        def compute_position_margin(S, K, sigma, size, option_type, is_long, r=0.0, f=None):  # type: ignore[no-redef]
+            ot = "call" if option_type == _OT.CALL else "put"
+            f = f if f is not None else 1.0 / 8760.0
+            init, maint, desc, def_risk, max_loss = _rust_pos_margin(
+                S, K, sigma, size, ot, is_long, r, f,
+            )
+            return MarginResult(
+                initial_margin=init,
+                maintenance_margin=maint,
+                worst_scenario=desc,
+                is_defined_risk=def_risk,
+                max_loss=max_loss,
+            )
+
+        def compute_spread_margin(S, sigma, legs, r=0.0, f=None):  # type: ignore[no-redef]
+            f = f if f is not None else 1.0 / 8760.0
+            tup_legs = [
+                (
+                    leg.strike,
+                    "call" if leg.option_type == _OT.CALL else "put",
+                    "long" if leg.side == _Side.LONG else "short",
+                    leg.size,
+                )
+                for leg in legs
+            ]
+            init, maint, desc, def_risk, max_loss = _rust_spread_margin(S, sigma, tup_legs, r, f)
+            return MarginResult(
+                initial_margin=init,
+                maintenance_margin=maint,
+                worst_scenario=desc,
+                is_defined_risk=def_risk,
+                max_loss=max_loss,
+            )
+
+        def liquidation_price(S, K, sigma, size, option_type, is_long, equity,  # type: ignore[no-redef]
+                              maintenance_pct=0.75, r=0.0, f=None):
+            ot = "call" if option_type == _OT.CALL else "put"
+            f = f if f is not None else 1.0 / 8760.0
+            return _rust_liq_price(S, K, sigma, size, ot, is_long, equity, maintenance_pct, r, f)
+
+        _USE_RUST = True
+        import logging as _logging
+        _logging.getLogger(__name__).info("perennia_math: rust kernel active (margin)")
+    except ImportError:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "PERENNIA_USE_RUST_MATH=1 set but perennia_math import failed; using python path"
+        )

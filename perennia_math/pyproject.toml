@@ -1,0 +1,17 @@
+[build-system]
+requires = ["maturin>=1.7"]
+build-backend = "maturin"
+
+[project]
+name = "perennia-math"
+version = "0.1.0"
+description = "Rust math kernel for Perennia (BS, everlasting, SPAN, liquidation)"
+requires-python = ">=3.11"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+]
+
+[tool.maturin]
+features = ["extension-module"]
+module-name = "perennia_math"

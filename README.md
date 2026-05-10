@@ -152,6 +152,30 @@ Circular imports are forbidden. `engine/` never imports from `api/`. `core/` has
 
 ---
 
+## Rust math kernel (optional)
+
+Perennia ships a Rust kernel (`perennia_math`) that implements Black-Scholes,
+everlasting pricing, SPAN margin, and liquidation calculations. It's a drop-in
+replacement for `core/black_scholes.py`, `core/everlasting.py`, `core/margin.py`
+gated by an env var.
+
+**Build:**
+
+    maturin develop --release -m perennia_math/Cargo.toml
+
+**Enable:**
+
+    PERENNIA_USE_RUST_MATH=1 uvicorn api.main:app
+
+**Verify:**
+
+    curl http://localhost:8000/health | jq .kernel    # → "rust"
+
+See [docs/rust-kernel-rollout.md](docs/rust-kernel-rollout.md) for the
+staged rollout procedure.
+
+---
+
 ## Pacifica Integration (Detailed)
 
 Pacifica is deeply embedded in Perennia’s runtime and is not treated as a thin order-routing plugin.

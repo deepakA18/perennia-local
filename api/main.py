@@ -646,14 +646,30 @@ def create_app() -> FastAPI:
     # Health check
     @app.get("/health")
     async def health():
-        comp = app.state.components
+        comp = getattr(app.state, "components", None)
+
+        # Determine active math kernel
+        if os.environ.get("PERENNIA_USE_RUST_MATH") == "1":
+            try:
+                import perennia_math
+                kernel = "rust"
+                kernel_version = perennia_math.kernel_version()
+            except ImportError:
+                kernel = "python"
+                kernel_version = None
+        else:
+            kernel = "python"
+            kernel_version = None
+
         return {
             "status": "ok",
             "service": "perennia-python",
+            "kernel": kernel,
+            "kernel_version": kernel_version,
             "positions": await state.position_count(),
-            "hedge_enabled": comp.hedge_engine is not None,
-            "funding_next_in": round(comp.funding_engine.seconds_until_next_settlement) if comp.funding_engine else 0,
-            "trading_halted": comp.risk_engine.is_halted if comp.risk_engine else False,
+            "hedge_enabled": comp.hedge_engine is not None if comp is not None else False,
+            "funding_next_in": round(comp.funding_engine.seconds_until_next_settlement) if comp is not None and comp.funding_engine else 0,
+            "trading_halted": comp.risk_engine.is_halted if comp is not None and comp.risk_engine else False,
         }
 
     return app
