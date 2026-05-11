@@ -55,3 +55,4 @@ archive/
 perennia_math/target/
 *.so
 *.whl
+.claude/
