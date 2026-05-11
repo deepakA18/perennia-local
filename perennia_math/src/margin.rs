@@ -3,6 +3,7 @@
 
 use crate::everlasting::{everlasting_price, DEFAULT_FUNDING_PERIOD};
 use crate::types::{Leg, MarginResult, OptionType, Side};
+use rayon::prelude::*;
 
 pub const SPOT_SHOCKS: [f64; 15] = [
     -0.80, -0.60, -0.50, -0.40, -0.30, -0.20, -0.10,
@@ -38,25 +39,36 @@ pub fn compute_position_margin(
         };
     }
 
-    let mut worst_loss = 0.0_f64;
-    let mut worst_desc = String::new();
+    // Build the (spot_shock, vol_mult) scenario list once, then evaluate in
+    // parallel. Reduction is `max` over loss (associative & commutative), so
+    // parallel order doesn't change the result.
+    let scenarios: Vec<(f64, f64)> = SPOT_SHOCKS
+        .iter()
+        .flat_map(|&s_shock| VOL_SHOCKS.iter().map(move |&v_mult| (s_shock, v_mult)))
+        .collect();
 
-    for &spot_shock in &SPOT_SHOCKS {
-        for &vol_mult in &VOL_SHOCKS {
+    let (worst_loss, worst_desc) = scenarios
+        .into_par_iter()
+        .map(|(spot_shock, vol_mult)| {
             let s_shocked = s * (1.0 + spot_shock);
             let sigma_shocked = sigma * vol_mult;
             if s_shocked <= 0.0 || sigma_shocked <= 0.01 {
-                continue;
+                return (0.0_f64, String::new());
             }
             let new_price = everlasting_price(s_shocked, k, sigma_shocked, r, f, option_type, 50);
             let pnl = (entry_price - new_price) * abs_size;
             let loss = -pnl;
-            if loss > worst_loss {
-                worst_loss = loss;
-                worst_desc = format!("spot:{:+.0}%,vol:{:.1}x", spot_shock * 100.0, vol_mult);
-            }
-        }
-    }
+            let desc = if loss > 0.0 {
+                format!("spot:{:+.0}%,vol:{:.1}x", spot_shock * 100.0, vol_mult)
+            } else {
+                String::new()
+            };
+            (loss, desc)
+        })
+        .reduce(
+            || (0.0_f64, String::new()),
+            |a, b| if a.0 >= b.0 { a } else { b },
+        );
 
     let notional_at_risk = abs_size * s.max(k);
     let worst_loss = worst_loss.max(0.05 * notional_at_risk);
@@ -92,7 +104,7 @@ pub struct PositionMarginInput {
 /// batch, not per position.
 #[must_use]
 pub fn compute_position_margin_batch(inputs: &[PositionMarginInput]) -> Vec<MarginResult> {
-    inputs.iter().map(|i| {
+    inputs.par_iter().map(|i| {
         compute_position_margin(i.s, i.k, i.sigma, i.size, i.option_type, i.is_long, i.r, i.f)
     }).collect()
 }
@@ -133,41 +145,68 @@ pub fn compute_spread_margin(
     grid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     grid.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
 
-    let mut worst_pnl = f64::INFINITY;
-    let mut worst_spot = s;
+    // Pure spot sweep at current vol — parallel reduction over (pnl, spot).
+    // `min` over pnl is associative & commutative; tiebreak by lower spot for
+    // deterministic worst_spot when two grid points produce identical pnl.
+    let (sweep_worst_pnl, sweep_worst_spot) = grid
+        .par_iter()
+        .filter(|&&s_test| s_test > 0.0)
+        .map(|&s_test| {
+            let mut portfolio_pnl = 0.0;
+            for leg in legs {
+                let entry = everlasting_price(s, leg.strike, sigma, r, f, leg.option_type, 50);
+                let test = everlasting_price(s_test, leg.strike, sigma, r, f, leg.option_type, 50);
+                portfolio_pnl += (test - entry) * leg.size * leg.sign();
+            }
+            (portfolio_pnl, s_test)
+        })
+        .reduce(
+            || (f64::INFINITY, s),
+            |a, b| {
+                #[allow(clippy::float_cmp, reason = "exact equality is intentional as deterministic tiebreaker when two parallel scenarios produce the same pnl")]
+                if b.0 < a.0 || (b.0 == a.0 && b.1 < a.1) { b } else { a }
+            },
+        );
 
-    // Pure spot sweep at current vol.
-    for &s_test in &grid {
-        if s_test <= 0.0 { continue; }
-        let mut portfolio_pnl = 0.0;
-        for leg in legs {
-            let entry = everlasting_price(s, leg.strike, sigma, r, f, leg.option_type, 50);
-            let test = everlasting_price(s_test, leg.strike, sigma, r, f, leg.option_type, 50);
-            portfolio_pnl += (test - entry) * leg.size * leg.sign();
-        }
-        if portfolio_pnl < worst_pnl {
-            worst_pnl = portfolio_pnl;
-            worst_spot = s_test;
-        }
-    }
+    let mut worst_pnl = sweep_worst_pnl;
+    let mut worst_spot = sweep_worst_spot;
 
-    // SPAN-style vol shocks at the SPAN spot grid.
-    for &vol_mult in &VOL_SHOCKS {
-        let sigma_shocked = sigma * vol_mult;
-        for &spot_shock in &SPOT_SHOCKS {
+    // SPAN-style vol×spot scenarios — parallel reduction, same shape as the
+    // spot sweep above. Merged with the running (worst_pnl, worst_spot)
+    // after the reduce.
+    let span_scenarios: Vec<(f64, f64)> = SPOT_SHOCKS
+        .iter()
+        .flat_map(|&s_shock| VOL_SHOCKS.iter().map(move |&v_mult| (s_shock, v_mult)))
+        .collect();
+
+    let (span_worst_pnl, span_worst_spot) = span_scenarios
+        .into_par_iter()
+        .map(|(spot_shock, vol_mult)| {
             let s_shocked = s * (1.0 + spot_shock);
-            if s_shocked <= 0.0 || sigma_shocked <= 0.01 { continue; }
+            let sigma_shocked = sigma * vol_mult;
+            if s_shocked <= 0.0 || sigma_shocked <= 0.01 {
+                return (f64::INFINITY, s);
+            }
             let mut portfolio_pnl = 0.0;
             for leg in legs {
                 let entry = everlasting_price(s, leg.strike, sigma, r, f, leg.option_type, 50);
                 let test = everlasting_price(s_shocked, leg.strike, sigma_shocked, r, f, leg.option_type, 50);
                 portfolio_pnl += (test - entry) * leg.size * leg.sign();
             }
-            if portfolio_pnl < worst_pnl {
-                worst_pnl = portfolio_pnl;
-                worst_spot = s_shocked;
-            }
-        }
+            (portfolio_pnl, s_shocked)
+        })
+        .reduce(
+            || (f64::INFINITY, s),
+            |a, b| {
+                #[allow(clippy::float_cmp, reason = "exact equality is intentional as deterministic tiebreaker when two parallel scenarios produce the same pnl")]
+                if b.0 < a.0 || (b.0 == a.0 && b.1 < a.1) { b } else { a }
+            },
+        );
+
+    #[allow(clippy::float_cmp, reason = "exact equality is intentional as deterministic tiebreaker when two parallel scenarios produce the same pnl")]
+    if span_worst_pnl < worst_pnl || (span_worst_pnl == worst_pnl && span_worst_spot < worst_spot) {
+        worst_pnl = span_worst_pnl;
+        worst_spot = span_worst_spot;
     }
 
     let max_loss = if worst_pnl < 0.0 { worst_pnl.abs() } else { 0.0 };
@@ -210,6 +249,12 @@ fn is_defined_risk(legs: &[Leg]) -> bool {
 
 /// Spot price at which equity hits maintenance margin. Bisection on
 /// [0.01*S, 5*S] for short calls (search up); [0.01*S, S] for short puts.
+///
+/// NOTE: calls `compute_position_margin` ~102× per invocation; each call
+/// now dispatches 45 rayon tasks across the SPAN scenarios. Avoid calling
+/// from inside a rayon parallel iterator until injectable thread-pool
+/// support lands (Phase 2d) — nested rayon work-stealing can saturate the
+/// global pool at scale.
 #[must_use]
 pub fn liquidation_price(
     s: f64,

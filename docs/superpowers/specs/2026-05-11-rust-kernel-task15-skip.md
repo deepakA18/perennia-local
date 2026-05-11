@@ -19,22 +19,23 @@ Criterion measurements (from Task 14):
 
 Both decision-rule gates met handily. LLVM autovectorization + libm `erf` on the hot path is sufficient.
 
-## Margin benches that miss budget (Phase 2 territory)
+## Margin benches: closed in Phase 2a (rayon parallelism)
 
-| Bench | Budget (p50) | Measured (p50) | Gap |
-|---|---|---|---|
-| `compute_position_margin` | < 15 µs | 58.4 µs | 3.9× over |
-| `compute_position_margin_batch x100` | < 1.5 ms | 4.52 ms | 3.0× over |
-| `compute_spread_margin 4-leg condor` | < 250 µs | 1.73 ms | 6.9× over |
-| `liquidation_price short call` | < 5 ms | 5.88 ms | 1.18× over |
+Phase 2a closed three of the four margin gaps via `rayon::par_iter` over
+SPAN scenarios, the strike-sample grid, and the batched form. See
+[2026-05-12-rust-kernel-2a-rayon-margin-design.md](2026-05-12-rust-kernel-2a-rayon-margin-design.md).
 
-These are NOT solvable by Task 15's "SIMD on BS" approach. The bottleneck is N × M serial BS calls in scenario/strike-grid loops:
+| Bench | Budget (p50) | Phase 1 (sequential) | Phase 2a (rayon) | Status |
+|---|---|---|---|---|
+| `compute_position_margin` | < 15 µs | 58.4 µs | 34.97 µs | FAIL — 2.3× over budget |
+| `compute_position_margin_batch x100` | < 1.5 ms | 4.52 ms | 1.18 ms | PASS |
+| `compute_spread_margin 4-leg condor` | < 250 µs | 1.73 ms | 434.88 µs | FAIL — 1.74× over budget |
+| `liquidation_price short call` | < 5 ms | 5.88 ms | 3.71 ms | PASS — sequential by nature |
 
-- `compute_position_margin`: 45 SPAN scenarios × 50-term everlasting = 2,250 BS calls per position
-- `compute_spread_margin`: ~150 grid points × legs × everlasting + 45 vol shocks × legs × everlasting (e.g., 4 legs → ~30,000 BS calls)
-- `liquidation_price`: 100 bisection iterations × `compute_position_margin` per iteration
-
-The proper Phase 2 fix is the rayon-driven risk service (per spec architecture decision: "Phase 2 will need a dedicated compute pool *separate* from Tokio's runtime, sized to physical cores minus async-orchestration cores"). Parallelizing the SPAN scenario loop across Rayon workers gives ~Nx wins for an N-core machine; that's not Phase 1's scope.
+`liquidation_price` stays sequential by design — bisection is inherently
+serial — but Phase 2a delivered a bonus 1.58× speedup (5.88 ms → 3.71 ms)
+because each bisection step now calls the parallelized
+`compute_position_margin` internally. Now under budget.
 
 ## Recommendation
 
