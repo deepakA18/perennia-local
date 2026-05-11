@@ -791,12 +791,19 @@ export default function App() {
           limit_price: limitPrice,
           stop_price: request.stopPrice,
         });
-        if (order) {
-          submittedOrders.push(order);
-        } else {
+        if (!order) {
           failureReason = `Order for ${leg.symbol} leg returned empty response.`;
           break;
         }
+        // A rejected order is a truthy object — explicitly check the status
+        // so we don't silently treat "Hedge unavailable" / etc. as success.
+        // The rollback path below cancels any earlier-submitted legs.
+        if (order.status === 'rejected') {
+          const reason = order.rejection_reason || order.last_error || 'unknown';
+          failureReason = `${leg.symbol} rejected: ${reason}`;
+          break;
+        }
+        submittedOrders.push(order);
       } catch (e: any) {
         failureReason = e.message || 'Unknown error';
         break;
