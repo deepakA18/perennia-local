@@ -168,6 +168,19 @@ function PositionsPanel({
     return Array.from(map.values()).sort((a, b) => a.asset.localeCompare(b.asset));
   }, [positions]);
 
+  // Render positions in a stable order so they don't shuffle on every REST/WS
+  // refresh. Sorting by opened_at ascending keeps existing rows fixed and
+  // appends new positions at the bottom. id is the tiebreaker for the
+  // (rare) case where two positions share an opened_at timestamp.
+  const sortedPositions = useMemo(
+    () => [...positions].sort((a, b) =>
+      a.opened_at !== b.opened_at
+        ? a.opened_at - b.opened_at
+        : a.id.localeCompare(b.id),
+    ),
+    [positions],
+  );
+
   const tabs: Array<{ key: ActivityTab; label: string }> = [
     { key: 'positions', label: `Positions${positions.length ? ` (${positions.length})` : ''}` },
     { key: 'assets', label: `Assets${assets.length ? ` (${assets.length})` : ''}` },
@@ -249,7 +262,7 @@ function PositionsPanel({
                 </tr>
               </thead>
               <tbody>
-                {positions.map((pos, i) => {
+                {sortedPositions.map((pos, i) => {
                   const pnlColor = pos.unrealized_pnl >= 0 ? GREEN : RED;
                   return (
                     <tr key={pos.id} style={{ background: i % 2 === 0 ? BG : SURFACE, borderBottom: `1px solid ${BORDER}`, height: 28 }}>
