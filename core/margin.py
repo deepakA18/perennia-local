@@ -54,12 +54,16 @@ def compute_position_margin(
     is_long: bool,
     r: float = DEFAULT_RISK_FREE_RATE,
     f: float = DEFAULT_FUNDING_PERIOD,
+    maintenance_pct: float = 0.75,
 ) -> MarginResult:
     """
     Margin for a single naked option position.
 
     Long options: margin = premium paid (max loss = premium).
     Short options: SPAN-like scenario analysis.
+
+    `maintenance_pct` is the fraction of initial_margin retained as
+    maintenance (typically 0.75; lower values give more headroom).
     """
     entry_price = everlasting_price(S, K, sigma, r, f, option_type)
 
@@ -70,7 +74,7 @@ def compute_position_margin(
         margin = entry_price * abs(size)
         return MarginResult(
             initial_margin=margin,
-            maintenance_margin=margin * 0.75,
+            maintenance_margin=margin * maintenance_pct,
             worst_scenario="premium_paid",
             is_defined_risk=True,
             max_loss=margin,
@@ -107,7 +111,7 @@ def compute_position_margin(
 
     return MarginResult(
         initial_margin=worst_loss,
-        maintenance_margin=worst_loss * 0.75,
+        maintenance_margin=worst_loss * maintenance_pct,
         worst_scenario=worst_desc,
         is_defined_risk=False,
         max_loss=None,
@@ -120,6 +124,7 @@ def compute_spread_margin(
     legs: list[Leg],
     r: float = DEFAULT_RISK_FREE_RATE,
     f: float = DEFAULT_FUNDING_PERIOD,
+    maintenance_pct: float = 0.75,
 ) -> MarginResult:
     """
     Margin for a multi-leg strategy.
@@ -195,7 +200,7 @@ def compute_spread_margin(
 
     return MarginResult(
         initial_margin=margin,
-        maintenance_margin=margin * 0.75,
+        maintenance_margin=margin * maintenance_pct,
         worst_scenario=f"spot=${worst_spot:.0f}",
         is_defined_risk=is_defined,
         max_loss=max_loss if is_defined else None,
@@ -266,7 +271,7 @@ def liquidation_price(
     def margin_at_spot(S_test: float) -> float:
         if S_test <= 0:
             return 1e18
-        mr = compute_position_margin(S_test, K, sigma, size, option_type, is_long, r, f)
+        mr = compute_position_margin(S_test, K, sigma, size, option_type, is_long, r, f, maintenance_pct)
         return mr.maintenance_margin
 
     # search downward for short calls, upward for short puts
@@ -305,11 +310,11 @@ if _os.environ.get("PERENNIA_USE_RUST_MATH") == "1":
         )
         from core.types import OptionType as _OT, Side as _Side
 
-        def compute_position_margin(S, K, sigma, size, option_type, is_long, r=0.0, f=None):  # type: ignore[no-redef]
+        def compute_position_margin(S, K, sigma, size, option_type, is_long, r=0.0, f=None, maintenance_pct=0.75):  # type: ignore[no-redef]
             ot = "call" if option_type == _OT.CALL else "put"
             f = f if f is not None else 1.0 / 8760.0
             init, maint, desc, def_risk, max_loss = _rust_pos_margin(
-                S, K, sigma, size, ot, is_long, r, f,
+                S, K, sigma, size, ot, is_long, r, f, maintenance_pct,
             )
             return MarginResult(
                 initial_margin=init,
@@ -319,7 +324,7 @@ if _os.environ.get("PERENNIA_USE_RUST_MATH") == "1":
                 max_loss=max_loss,
             )
 
-        def compute_spread_margin(S, sigma, legs, r=0.0, f=None):  # type: ignore[no-redef]
+        def compute_spread_margin(S, sigma, legs, r=0.0, f=None, maintenance_pct=0.75):  # type: ignore[no-redef]
             f = f if f is not None else 1.0 / 8760.0
             tup_legs = [
                 (
@@ -330,7 +335,7 @@ if _os.environ.get("PERENNIA_USE_RUST_MATH") == "1":
                 )
                 for leg in legs
             ]
-            init, maint, desc, def_risk, max_loss = _rust_spread_margin(S, sigma, tup_legs, r, f)
+            init, maint, desc, def_risk, max_loss = _rust_spread_margin(S, sigma, tup_legs, r, f, maintenance_pct)
             return MarginResult(
                 initial_margin=init,
                 maintenance_margin=maint,

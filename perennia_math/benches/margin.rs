@@ -13,7 +13,7 @@ fn bench_position_margin_short(c: &mut Criterion) {
         b.iter(|| compute_position_margin_native(
             black_box(50000.0), black_box(50000.0), black_box(0.6),
             black_box(1.0), black_box(OptionType::Call), black_box(false),
-            black_box(0.0), black_box(1.0 / 8760.0),
+            black_box(0.0), black_box(1.0 / 8760.0), black_box(0.75),
         ))
     });
 }
@@ -29,6 +29,7 @@ fn bench_position_margin_batch_100(c: &mut Criterion) {
         is_long: false,
         r: 0.0,
         f: 1.0 / 8760.0,
+        maintenance_pct: 0.75,
     }).collect();
     c.bench_function("compute_position_margin_batch x100", |b| {
         b.iter(|| compute_position_margin_batch_native(black_box(&inputs)))
@@ -45,7 +46,7 @@ fn bench_spread_margin_4leg(c: &mut Criterion) {
     c.bench_function("compute_spread_margin 4-leg condor", |b| {
         b.iter(|| compute_spread_margin_native(
             black_box(50000.0), black_box(0.6), black_box(&legs),
-            black_box(0.0), black_box(1.0 / 8760.0),
+            black_box(0.0), black_box(1.0 / 8760.0), black_box(0.75),
         ))
     });
 }

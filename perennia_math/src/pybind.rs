@@ -84,25 +84,26 @@ pub fn funding_rate(py: Python<'_>, mark: f64, s: f64, k: f64, option_type: &str
 }
 
 #[pyfunction]
-#[pyo3(signature = (s, k, sigma, size, option_type, is_long, r=0.0, f=ev::DEFAULT_FUNDING_PERIOD))]
-pub fn compute_position_margin(py: Python<'_>, s: f64, k: f64, sigma: f64, size: f64, option_type: &str, is_long: bool, r: f64, f: f64) -> PyResult<(f64, f64, String, bool, Option<f64>)> {
+#[pyo3(signature = (s, k, sigma, size, option_type, is_long, r=0.0, f=ev::DEFAULT_FUNDING_PERIOD, maintenance_pct=0.75))]
+pub fn compute_position_margin(py: Python<'_>, s: f64, k: f64, sigma: f64, size: f64, option_type: &str, is_long: bool, r: f64, f: f64, maintenance_pct: f64) -> PyResult<(f64, f64, String, bool, Option<f64>)> {
     let ot = parse_option_type(option_type)?;
-    let m = py.allow_threads(|| mg::compute_position_margin(s, k, sigma, size, ot, is_long, r, f));
+    let m = py.allow_threads(|| mg::compute_position_margin(s, k, sigma, size, ot, is_long, r, f, maintenance_pct));
     Ok(m.into_tuple())
 }
 
-/// Batched form: `inputs` is a list of (s, k, sigma, size, option_type, is_long, r, f).
+/// Batched form: `inputs` is a list of
+/// (s, k, sigma, size, option_type, is_long, r, f, maintenance_pct).
 /// GIL is released once for the whole batch — much faster than N singular calls.
 #[pyfunction]
 pub fn compute_position_margin_batch(
     py: Python<'_>,
-    inputs: Vec<(f64, f64, f64, f64, String, bool, f64, f64)>,
+    inputs: Vec<(f64, f64, f64, f64, String, bool, f64, f64, f64)>,
 ) -> PyResult<Vec<(f64, f64, String, bool, Option<f64>)>> {
-    let parsed: PyResult<Vec<PositionMarginInput>> = inputs.into_iter().map(|(s, k, sigma, size, ot_s, is_long, r, f)| {
+    let parsed: PyResult<Vec<PositionMarginInput>> = inputs.into_iter().map(|(s, k, sigma, size, ot_s, is_long, r, f, maintenance_pct)| {
         Ok(PositionMarginInput {
             s, k, sigma, size,
             option_type: parse_option_type(&ot_s)?,
-            is_long, r, f,
+            is_long, r, f, maintenance_pct,
         })
     }).collect();
     let parsed = parsed?;
@@ -111,8 +112,8 @@ pub fn compute_position_margin_batch(
 }
 
 #[pyfunction]
-#[pyo3(signature = (s, sigma, legs, r=0.0, f=ev::DEFAULT_FUNDING_PERIOD))]
-pub fn compute_spread_margin(py: Python<'_>, s: f64, sigma: f64, legs: Vec<(f64, String, String, f64)>, r: f64, f: f64) -> PyResult<(f64, f64, String, bool, Option<f64>)> {
+#[pyo3(signature = (s, sigma, legs, r=0.0, f=ev::DEFAULT_FUNDING_PERIOD, maintenance_pct=0.75))]
+pub fn compute_spread_margin(py: Python<'_>, s: f64, sigma: f64, legs: Vec<(f64, String, String, f64)>, r: f64, f: f64, maintenance_pct: f64) -> PyResult<(f64, f64, String, bool, Option<f64>)> {
     let parsed: PyResult<Vec<Leg>> = legs.into_iter().map(|(strike, ot, side, size)| {
         Ok(Leg {
             strike,
@@ -122,7 +123,7 @@ pub fn compute_spread_margin(py: Python<'_>, s: f64, sigma: f64, legs: Vec<(f64,
         })
     }).collect();
     let parsed = parsed?;
-    let m = py.allow_threads(|| mg::compute_spread_margin(s, sigma, &parsed, r, f));
+    let m = py.allow_threads(|| mg::compute_spread_margin(s, sigma, &parsed, r, f, maintenance_pct));
     Ok(m.into_tuple())
 }
 

@@ -1,7 +1,7 @@
 //! Everlasting options pricing. Mirrors core/everlasting.py.
 //! V_∞ = Σ_{n=1}^{N} (1/2)^n · BS(T = n·f)
 
-use crate::black_scholes::{bs_greeks, bs_price, intrinsic};
+use crate::black_scholes::{bs_greeks, bs_price, bs_price_and_greeks, intrinsic};
 use crate::types::{Greeks, OptionType};
 
 pub const HOURS_PER_YEAR: f64 = 8760.0;
@@ -72,8 +72,11 @@ pub fn everlasting_greeks(
     Greeks { delta, gamma, theta, vega, rho }
 }
 
-/// Combined price + greeks in one pass. Avoids redundant iteration of the
-/// 50-term series when both are needed (every quote requires both).
+/// Combined price + greeks in one pass. Each BS term is evaluated via
+/// [`bs_price_and_greeks`], which shares `d1`, `d2`, `sqrt_t`, `pdf_d1`,
+/// `df`, and overlapping `norm_cdf` calls between price and greeks — ~30%
+/// fewer FLOPs per term vs calling `bs_price` and `bs_greeks` separately.
+/// Bit-equivalent to the two-call form.
 #[inline]
 #[must_use]
 pub fn everlasting_price_and_greeks(
@@ -93,8 +96,8 @@ pub fn everlasting_price_and_greeks(
         let w = WEIGHTS[i];
         #[allow(clippy::cast_precision_loss, reason = "i < DEFAULT_N_TERMS = 50")]
         let t = (i + 1) as f64 * f;
-        price += w * bs_price(s, k, t, sigma, r, option_type);
-        let g = bs_greeks(s, k, t, sigma, r, option_type);
+        let (p, g) = bs_price_and_greeks(s, k, t, sigma, r, option_type);
+        price += w * p;
         delta += w * g.delta;
         gamma += w * g.gamma;
         theta += w * g.theta;

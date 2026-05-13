@@ -89,9 +89,9 @@ def test_compute_position_margin_agreement(s: float, k: float, sig: float, sz: f
 def test_batch_position_margin_matches_singular():
     """Batch form must be identical (per element) to N singular calls."""
     inputs = [
-        (50000.0, 50000.0, 0.6, 1.0, "call", False, 0.0, 1.0/8760.0),
-        (50000.0, 45000.0, 0.6, 2.0, "put", False, 0.0, 1.0/8760.0),
-        (50000.0, 55000.0, 0.6, 1.5, "call", True, 0.0, 1.0/8760.0),
+        (50000.0, 50000.0, 0.6, 1.0, "call", False, 0.0, 1.0/8760.0, 0.75),
+        (50000.0, 45000.0, 0.6, 2.0, "put", False, 0.0, 1.0/8760.0, 0.75),
+        (50000.0, 55000.0, 0.6, 1.5, "call", True, 0.0, 1.0/8760.0, 0.75),
     ]
     batch = rust.compute_position_margin_batch(inputs)
     singles = [rust.compute_position_margin(*inp) for inp in inputs]

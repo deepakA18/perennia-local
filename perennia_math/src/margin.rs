@@ -12,8 +12,43 @@ pub const SPOT_SHOCKS: [f64; 15] = [
 ];
 pub const VOL_SHOCKS: [f64; 3] = [0.8, 1.0, 1.2];
 
+/// Cartesian product `SPOT_SHOCKS × VOL_SHOCKS`, materialized at compile
+/// time. Saves a 45-element `Vec` allocation per margin call (the old form
+/// rebuilt this list inside every `compute_position_margin` and
+/// `compute_spread_margin` invocation).
+pub const SPAN_SCENARIOS: [(f64, f64); SPOT_SHOCKS.len() * VOL_SHOCKS.len()] = {
+    let mut arr = [(0.0_f64, 0.0_f64); SPOT_SHOCKS.len() * VOL_SHOCKS.len()];
+    let mut idx = 0;
+    let mut s = 0;
+    while s < SPOT_SHOCKS.len() {
+        let mut v = 0;
+        while v < VOL_SHOCKS.len() {
+            arr[idx] = (SPOT_SHOCKS[s], VOL_SHOCKS[v]);
+            idx += 1;
+            v += 1;
+        }
+        s += 1;
+    }
+    arr
+};
+
+/// Batch sizes below this threshold skip outer rayon parallelism in
+/// `compute_position_margin_batch` — task-dispatch overhead exceeds the
+/// benefit for tiny batches. Inner parallelism (over 45 SPAN scenarios)
+/// is still used in both branches.
+const BATCH_PARALLEL_THRESHOLD: usize = 8;
+
 /// SPAN-style position margin. Long: premium paid. Short: worst-case loss
 /// across 15 spot × 3 vol shocks, floored at 5% × size × max(S, K).
+/// `maintenance_pct` is the fraction of `initial_margin` retained as
+/// maintenance (typically 0.75; lower values give more headroom before
+/// liquidation).
+///
+/// Parallelizes the 45 SPAN scenarios via rayon. Callers that already run
+/// inside a rayon parallel context (`compute_position_margin_batch` above
+/// its size threshold, future risk-service liquidation sweeps) must use
+/// [`compute_position_margin_inner`] instead to avoid nested work-stealing
+/// on the global pool.
 #[must_use]
 pub fn compute_position_margin(
     s: f64,
@@ -24,6 +59,7 @@ pub fn compute_position_margin(
     is_long: bool,
     r: f64,
     f: f64,
+    maintenance_pct: f64,
 ) -> MarginResult {
     let entry_price = everlasting_price(s, k, sigma, r, f, option_type, 50);
     let abs_size = size.abs();
@@ -32,50 +68,123 @@ pub fn compute_position_margin(
         let margin = entry_price * abs_size;
         return MarginResult {
             initial_margin: margin,
-            maintenance_margin: margin * 0.75,
+            maintenance_margin: margin * maintenance_pct,
             worst_scenario: "premium_paid".to_string(),
             is_defined_risk: true,
             max_loss: Some(margin),
         };
     }
 
-    // Build the (spot_shock, vol_mult) scenario list once, then evaluate in
-    // parallel. Reduction is `max` over loss (associative & commutative), so
-    // parallel order doesn't change the result.
-    let scenarios: Vec<(f64, f64)> = SPOT_SHOCKS
-        .iter()
-        .flat_map(|&s_shock| VOL_SHOCKS.iter().map(move |&v_mult| (s_shock, v_mult)))
-        .collect();
-
-    let (worst_loss, worst_desc) = scenarios
-        .into_par_iter()
-        .map(|(spot_shock, vol_mult)| {
+    // Reduction is `max` over loss (associative & commutative), so parallel
+    // order doesn't change the result. Carry `(loss, scenario_idx)` through
+    // the reduce — a 16-byte `Copy` tuple — and format the winning
+    // description post-reduce. Saves up to 45 heap allocations per call
+    // (~4500 per `liquidation_price` invocation).
+    let (worst_loss, worst_idx) = SPAN_SCENARIOS
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &(spot_shock, vol_mult))| {
             let s_shocked = s * (1.0 + spot_shock);
             let sigma_shocked = sigma * vol_mult;
             if s_shocked <= 0.0 || sigma_shocked <= 0.01 {
-                return (0.0_f64, String::new());
+                return (0.0_f64, idx);
             }
             let new_price = everlasting_price(s_shocked, k, sigma_shocked, r, f, option_type, 50);
             let pnl = (entry_price - new_price) * abs_size;
             let loss = -pnl;
-            let desc = if loss > 0.0 {
-                format!("spot:{:+.0}%,vol:{:.1}x", spot_shock * 100.0, vol_mult)
-            } else {
-                String::new()
-            };
-            (loss, desc)
+            (loss, idx)
         })
         .reduce(
-            || (0.0_f64, String::new()),
+            || (0.0_f64, 0usize),
             |a, b| if a.0 >= b.0 { a } else { b },
         );
+
+    let worst_desc = if worst_loss > 0.0 {
+        let (spot_shock, vol_mult) = SPAN_SCENARIOS[worst_idx];
+        format!("spot:{:+.0}%,vol:{:.1}x", spot_shock * 100.0, vol_mult)
+    } else {
+        String::new()
+    };
 
     let notional_at_risk = abs_size * s.max(k);
     let worst_loss = worst_loss.max(0.05 * notional_at_risk);
 
     MarginResult {
         initial_margin: worst_loss,
-        maintenance_margin: worst_loss * 0.75,
+        maintenance_margin: worst_loss * maintenance_pct,
+        worst_scenario: worst_desc,
+        is_defined_risk: false,
+        max_loss: None,
+    }
+}
+
+/// Sequential-scenario sibling of [`compute_position_margin`]. Same inputs,
+/// same outputs (modulo non-deterministic tie-breaking on `worst_scenario`),
+/// but iterates the 45 SPAN scenarios serially. Use this from callers that
+/// already own outer rayon parallelism (large `compute_position_margin_batch`
+/// invocations, future per-account liquidation sweeps) so the global pool
+/// isn't asked to nest work-steal.
+#[must_use]
+pub(crate) fn compute_position_margin_inner(
+    s: f64,
+    k: f64,
+    sigma: f64,
+    size: f64,
+    option_type: OptionType,
+    is_long: bool,
+    r: f64,
+    f: f64,
+    maintenance_pct: f64,
+) -> MarginResult {
+    let entry_price = everlasting_price(s, k, sigma, r, f, option_type, 50);
+    let abs_size = size.abs();
+
+    if is_long {
+        let margin = entry_price * abs_size;
+        return MarginResult {
+            initial_margin: margin,
+            maintenance_margin: margin * maintenance_pct,
+            worst_scenario: "premium_paid".to_string(),
+            is_defined_risk: true,
+            max_loss: Some(margin),
+        };
+    }
+
+    // Track winning shocks as f64 only; format the description string once
+    // at the end so the hot loop allocates zero heap memory.
+    let mut worst_loss = 0.0_f64;
+    let mut worst_shock = 0.0_f64;
+    let mut worst_vol = 0.0_f64;
+    for &spot_shock in &SPOT_SHOCKS {
+        for &vol_mult in &VOL_SHOCKS {
+            let s_shocked = s * (1.0 + spot_shock);
+            let sigma_shocked = sigma * vol_mult;
+            if s_shocked <= 0.0 || sigma_shocked <= 0.01 {
+                continue;
+            }
+            let new_price = everlasting_price(s_shocked, k, sigma_shocked, r, f, option_type, 50);
+            let pnl = (entry_price - new_price) * abs_size;
+            let loss = -pnl;
+            if loss > worst_loss {
+                worst_loss = loss;
+                worst_shock = spot_shock;
+                worst_vol = vol_mult;
+            }
+        }
+    }
+
+    let worst_desc = if worst_loss > 0.0 {
+        format!("spot:{:+.0}%,vol:{:.1}x", worst_shock * 100.0, worst_vol)
+    } else {
+        String::new()
+    };
+
+    let notional_at_risk = abs_size * s.max(k);
+    let worst_loss = worst_loss.max(0.05 * notional_at_risk);
+
+    MarginResult {
+        initial_margin: worst_loss,
+        maintenance_margin: worst_loss * maintenance_pct,
         worst_scenario: worst_desc,
         is_defined_risk: false,
         max_loss: None,
@@ -96,21 +205,37 @@ pub struct PositionMarginInput {
     pub is_long: bool,
     pub r: f64,
     pub f: f64,
+    pub maintenance_pct: f64,
 }
 
-/// Batched position margin. Sequential in Phase 1; Phase 2 risk service
-/// will pass an injected ThreadPool and switch to par_iter. Even sequential
-/// is faster than N PyO3 round-trips because the GIL is released once per
-/// batch, not per position.
+/// Batched position margin. Dispatch is workload-size aware:
+/// - Batches below [`BATCH_PARALLEL_THRESHOLD`] skip outer rayon entirely and
+///   loop sequentially over [`compute_position_margin`] (each item still
+///   gets inner SPAN parallelism). Avoids dispatch overhead for tiny batches.
+/// - At or above the threshold, both outer (per-item) and inner (per-scenario)
+///   levels run in parallel. Rayon's work-stealing handles the nesting and
+///   load-balances irregular long/short item mixes better than outer-only
+///   parallelism on this workload.
+///
+/// Callers that intend to invoke this from inside an *outer* rayon parallel
+/// iterator (e.g., a future per-account risk sweep) should switch to
+/// [`compute_position_margin_inner`] explicitly to keep parallelism flat.
 #[must_use]
 pub fn compute_position_margin_batch(inputs: &[PositionMarginInput]) -> Vec<MarginResult> {
-    inputs.par_iter().map(|i| {
-        compute_position_margin(i.s, i.k, i.sigma, i.size, i.option_type, i.is_long, i.r, i.f)
-    }).collect()
+    if inputs.len() < BATCH_PARALLEL_THRESHOLD {
+        inputs.iter().map(|i| {
+            compute_position_margin(i.s, i.k, i.sigma, i.size, i.option_type, i.is_long, i.r, i.f, i.maintenance_pct)
+        }).collect()
+    } else {
+        inputs.par_iter().map(|i| {
+            compute_position_margin(i.s, i.k, i.sigma, i.size, i.option_type, i.is_long, i.r, i.f, i.maintenance_pct)
+        }).collect()
+    }
 }
 
 /// Multi-leg portfolio margin. Defined-risk strategies (vertical spreads,
 /// condors, butterflies) get max_loss; uncovered short exposure → unlimited.
+/// `maintenance_pct` controls maintenance-margin fraction (default 0.75).
 #[must_use]
 pub fn compute_spread_margin(
     s: f64,
@@ -118,6 +243,7 @@ pub fn compute_spread_margin(
     legs: &[Leg],
     r: f64,
     f: f64,
+    maintenance_pct: f64,
 ) -> MarginResult {
     if legs.is_empty() {
         return MarginResult {
@@ -145,6 +271,14 @@ pub fn compute_spread_margin(
     grid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     grid.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
 
+    // Per-leg entry prices at current spot. Hoisted once so the grid sweep
+    // (~150 points) and SPAN reduction (45 scenarios) don't recompute them
+    // per iteration — that was ~600 redundant 50-term BS series per 4-leg
+    // call before this hoist.
+    let entry_prices: Vec<f64> = legs.iter()
+        .map(|leg| everlasting_price(s, leg.strike, sigma, r, f, leg.option_type, 50))
+        .collect();
+
     // Pure spot sweep at current vol — parallel reduction over (pnl, spot).
     // `min` over pnl is associative & commutative; tiebreak by lower spot for
     // deterministic worst_spot when two grid points produce identical pnl.
@@ -153,8 +287,7 @@ pub fn compute_spread_margin(
         .filter(|&&s_test| s_test > 0.0)
         .map(|&s_test| {
             let mut portfolio_pnl = 0.0;
-            for leg in legs {
-                let entry = everlasting_price(s, leg.strike, sigma, r, f, leg.option_type, 50);
+            for (leg, &entry) in legs.iter().zip(entry_prices.iter()) {
                 let test = everlasting_price(s_test, leg.strike, sigma, r, f, leg.option_type, 50);
                 portfolio_pnl += (test - entry) * leg.size * leg.sign();
             }
@@ -173,23 +306,17 @@ pub fn compute_spread_margin(
 
     // SPAN-style vol×spot scenarios — parallel reduction, same shape as the
     // spot sweep above. Merged with the running (worst_pnl, worst_spot)
-    // after the reduce.
-    let span_scenarios: Vec<(f64, f64)> = SPOT_SHOCKS
-        .iter()
-        .flat_map(|&s_shock| VOL_SHOCKS.iter().map(move |&v_mult| (s_shock, v_mult)))
-        .collect();
-
-    let (span_worst_pnl, span_worst_spot) = span_scenarios
-        .into_par_iter()
-        .map(|(spot_shock, vol_mult)| {
+    // after the reduce. Iterates the compile-time `SPAN_SCENARIOS` const.
+    let (span_worst_pnl, span_worst_spot) = SPAN_SCENARIOS
+        .par_iter()
+        .map(|&(spot_shock, vol_mult)| {
             let s_shocked = s * (1.0 + spot_shock);
             let sigma_shocked = sigma * vol_mult;
             if s_shocked <= 0.0 || sigma_shocked <= 0.01 {
                 return (f64::INFINITY, s);
             }
             let mut portfolio_pnl = 0.0;
-            for leg in legs {
-                let entry = everlasting_price(s, leg.strike, sigma, r, f, leg.option_type, 50);
+            for (leg, &entry) in legs.iter().zip(entry_prices.iter()) {
                 let test = everlasting_price(s_shocked, leg.strike, sigma_shocked, r, f, leg.option_type, 50);
                 portfolio_pnl += (test - entry) * leg.size * leg.sign();
             }
@@ -213,9 +340,8 @@ pub fn compute_spread_margin(
     let is_defined = is_defined_risk(legs);
 
     let mut premium_floor = 0.0;
-    for leg in legs {
+    for (leg, &p) in legs.iter().zip(entry_prices.iter()) {
         if leg.side == Side::Long {
-            let p = everlasting_price(s, leg.strike, sigma, r, f, leg.option_type, 50);
             premium_floor += p * leg.size;
         }
     }
@@ -224,7 +350,7 @@ pub fn compute_spread_margin(
 
     MarginResult {
         initial_margin: margin,
-        maintenance_margin: margin * 0.75,
+        maintenance_margin: margin * maintenance_pct,
         worst_scenario: format!("spot=${worst_spot:.0}"),
         is_defined_risk: is_defined,
         max_loss: if is_defined { Some(max_loss) } else { None },
@@ -250,11 +376,12 @@ fn is_defined_risk(legs: &[Leg]) -> bool {
 /// Spot price at which equity hits maintenance margin. Bisection on
 /// [0.01*S, 5*S] for short calls (search up); [0.01*S, S] for short puts.
 ///
-/// NOTE: calls `compute_position_margin` ~102× per invocation; each call
-/// now dispatches 45 rayon tasks across the SPAN scenarios. Avoid calling
-/// from inside a rayon parallel iterator until injectable thread-pool
-/// support lands (Phase 2d) — nested rayon work-stealing can saturate the
-/// global pool at scale.
+/// The bisection itself is inherently sequential. Each of its ~100 steps
+/// calls [`compute_position_margin`] (parallel-inner) — single-call use
+/// from Python benefits from the 45-scenario parallel reduction. A future
+/// per-account liquidation sweep should call this from outer rayon
+/// alongside switching `margin_at` to [`compute_position_margin_inner`] to
+/// avoid nested work-stealing.
 #[must_use]
 pub fn liquidation_price(
     s: f64,
@@ -264,7 +391,7 @@ pub fn liquidation_price(
     option_type: OptionType,
     is_long: bool,
     equity: f64,
-    _maintenance_pct: f64, // unused: maintenance is internal to compute_position_margin
+    maintenance_pct: f64,
     r: f64,
     f: f64,
 ) -> Option<f64> {
@@ -283,7 +410,7 @@ pub fn liquidation_price(
     };
     let margin_at = |s_test: f64| -> f64 {
         if s_test <= 0.0 { return 1e18; }
-        compute_position_margin(s_test, k, sigma, size, option_type, false, r, f).maintenance_margin
+        compute_position_margin(s_test, k, sigma, size, option_type, false, r, f, maintenance_pct).maintenance_margin
     };
 
     let (mut lo, mut hi) = match option_type {
@@ -316,7 +443,7 @@ mod tests {
     fn long_position_margin_equals_premium() {
         let s = 50000.0; let k = 50000.0; let sigma = 0.6; let size = 2.0;
         let r = 0.0; let f = DEFAULT_FUNDING_PERIOD;
-        let m = compute_position_margin(s, k, sigma, size, OptionType::Call, true, r, f);
+        let m = compute_position_margin(s, k, sigma, size, OptionType::Call, true, r, f, 0.75);
         let premium = everlasting_price(s, k, sigma, r, f, OptionType::Call, 50) * size;
         assert!((m.initial_margin - premium).abs() < 1e-9);
         assert!((m.maintenance_margin - 0.75 * premium).abs() < 1e-9);
@@ -326,9 +453,22 @@ mod tests {
     }
 
     #[test]
+    fn position_margin_honors_custom_maintenance_pct() {
+        // Same inputs, varying maintenance_pct. initial_margin unchanged; only
+        // maintenance_margin scales.
+        let s = 50000.0; let k = 50000.0; let sigma = 0.6; let size = 1.0;
+        let r = 0.0; let f = DEFAULT_FUNDING_PERIOD;
+        let m_default = compute_position_margin(s, k, sigma, size, OptionType::Call, false, r, f, 0.75);
+        let m_custom = compute_position_margin(s, k, sigma, size, OptionType::Call, false, r, f, 0.5);
+        assert!((m_default.initial_margin - m_custom.initial_margin).abs() < 1e-12);
+        assert!((m_custom.maintenance_margin - m_custom.initial_margin * 0.5).abs() < 1e-9);
+        assert!((m_default.maintenance_margin - m_default.initial_margin * 0.75).abs() < 1e-9);
+    }
+
+    #[test]
     fn short_position_margin_matches_python_reference() {
         let m = compute_position_margin(
-            50000.0, 50000.0, 0.6, 1.0, OptionType::Call, false, 0.0, DEFAULT_FUNDING_PERIOD,
+            50000.0, 50000.0, 0.6, 1.0, OptionType::Call, false, 0.0, DEFAULT_FUNDING_PERIOD, 0.75,
         );
         let expected_initial = 39827.72317800286_f64;
         assert!((m.initial_margin - expected_initial).abs() < 1e-6,
@@ -340,9 +480,32 @@ mod tests {
     #[test]
     fn short_position_margin_floor_applied_for_deep_otm() {
         let s = 100000.0; let k = 30000.0; let sigma = 0.4;
-        let m = compute_position_margin(s, k, sigma, 1.0, OptionType::Put, false, 0.0, DEFAULT_FUNDING_PERIOD);
+        let m = compute_position_margin(s, k, sigma, 1.0, OptionType::Put, false, 0.0, DEFAULT_FUNDING_PERIOD, 0.75);
         let floor = 0.05 * 1.0 * s.max(k);
         assert!(m.initial_margin >= floor - 1e-6);
+    }
+
+    #[test]
+    fn inner_matches_parallel_position_margin() {
+        // `_inner` (sequential scenarios) must agree with the public parallel
+        // form on `initial_margin`. Both reduce `max` over the same 45
+        // scenarios; only the (non-tested) `worst_scenario` description can
+        // differ on ties due to parallel-reduce ordering.
+        let cases = [
+            (50000.0, 50000.0, 0.6, 1.0, OptionType::Call, false),
+            (50000.0, 45000.0, 0.6, 2.0, OptionType::Put, false),
+            (100000.0, 30000.0, 0.4, 1.0, OptionType::Put, false),  // floor case
+            (50000.0, 50000.0, 0.6, 1.5, OptionType::Call, true),    // long premium path
+        ];
+        for &(s, k, sig, sz, ot, il) in &cases {
+            let par = compute_position_margin(s, k, sig, sz, ot, il, 0.0, DEFAULT_FUNDING_PERIOD, 0.75);
+            let seq = compute_position_margin_inner(s, k, sig, sz, ot, il, 0.0, DEFAULT_FUNDING_PERIOD, 0.75);
+            assert!((par.initial_margin - seq.initial_margin).abs() < 1e-12,
+                "case {:?}: par={} seq={}", (s, k, sig, sz, ot, il), par.initial_margin, seq.initial_margin);
+            assert!((par.maintenance_margin - seq.maintenance_margin).abs() < 1e-12);
+            assert_eq!(par.is_defined_risk, seq.is_defined_risk);
+            assert_eq!(par.max_loss, seq.max_loss);
+        }
     }
 
     #[test]
@@ -353,12 +516,12 @@ mod tests {
             (50000.0, 55000.0, 0.6, 1.5, OptionType::Call, true),
         ];
         let inputs: Vec<PositionMarginInput> = positions.iter().map(|&(s, k, sig, sz, ot, il)| {
-            PositionMarginInput { s, k, sigma: sig, size: sz, option_type: ot, is_long: il, r: 0.0, f: DEFAULT_FUNDING_PERIOD }
+            PositionMarginInput { s, k, sigma: sig, size: sz, option_type: ot, is_long: il, r: 0.0, f: DEFAULT_FUNDING_PERIOD, maintenance_pct: 0.75 }
         }).collect();
         let batch = compute_position_margin_batch(&inputs);
         assert_eq!(batch.len(), positions.len());
         for (i, &(s, k, sig, sz, ot, il)) in positions.iter().enumerate() {
-            let single = compute_position_margin(s, k, sig, sz, ot, il, 0.0, DEFAULT_FUNDING_PERIOD);
+            let single = compute_position_margin(s, k, sig, sz, ot, il, 0.0, DEFAULT_FUNDING_PERIOD, 0.75);
             assert!((batch[i].initial_margin - single.initial_margin).abs() < 1e-10,
                 "batch[{}] disagrees: {} vs {}", i, batch[i].initial_margin, single.initial_margin);
             assert_eq!(batch[i].is_defined_risk, single.is_defined_risk);
@@ -372,11 +535,28 @@ mod tests {
             Leg { strike: 50000.0, option_type: OptionType::Call, side: Side::Long, size: 1.0 },
             Leg { strike: 55000.0, option_type: OptionType::Call, side: Side::Short, size: 1.0 },
         ];
-        let m = compute_spread_margin(50000.0, 0.6, &legs, 0.0, DEFAULT_FUNDING_PERIOD);
+        let m = compute_spread_margin(50000.0, 0.6, &legs, 0.0, DEFAULT_FUNDING_PERIOD, 0.75);
         let expected_initial = 172.27682199710915_f64;
         assert!((m.initial_margin - expected_initial).abs() < 1e-6,
             "initial: {} vs {}", m.initial_margin, expected_initial);
         assert_eq!(m.is_defined_risk, true);
+    }
+
+    #[test]
+    fn liquidation_price_lower_maintenance_pct_moves_threshold() {
+        // Lower maintenance_pct → lower maintenance threshold → liquidation
+        // happens farther out (later) for an insolvent-at-spot short call.
+        let s = 50000.0;
+        let liq_default = liquidation_price(
+            s, s, 0.6, 1.0, OptionType::Call, false, 5000.0, 0.75, 0.0, DEFAULT_FUNDING_PERIOD,
+        ).expect("default pct: expected a liq price");
+        let liq_loose = liquidation_price(
+            s, s, 0.6, 1.0, OptionType::Call, false, 5000.0, 0.50, 0.0, DEFAULT_FUNDING_PERIOD,
+        ).expect("0.5 pct: expected a liq price");
+        // Looser maintenance lets the position survive longer → higher spot
+        // before liquidation for a short call.
+        assert!(liq_loose >= liq_default,
+            "looser maintenance should not liquidate earlier: default={}, loose={}", liq_default, liq_loose);
     }
 
     #[test]
