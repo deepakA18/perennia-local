@@ -9,7 +9,7 @@ use crate::black_scholes as bs;
 use crate::everlasting as ev;
 use crate::margin as mg;
 use crate::margin::PositionMarginInput;
-use crate::types::{Leg, OptionType, Side};
+use crate::types::{Leg, MarginResult, OptionType, Side};
 
 fn parse_option_type(s: &str) -> PyResult<OptionType> {
     match s {
@@ -92,8 +92,12 @@ pub fn compute_position_margin(py: Python<'_>, s: f64, k: f64, sigma: f64, size:
 }
 
 /// Batched form: `inputs` is a list of
-/// (s, k, sigma, size, option_type, is_long, r, f, maintenance_pct).
+/// `(s, k, sigma, size, option_type, is_long, r, f, maintenance_pct)`.
 /// GIL is released once for the whole batch — much faster than N singular calls.
+///
+/// No `#[pyo3(signature = ...)]` here: this function takes a single positional
+/// argument (`inputs`) and has no kwargs to default. The per-position defaults
+/// live in the singular `compute_position_margin` wrapper.
 #[pyfunction]
 pub fn compute_position_margin_batch(
     py: Python<'_>,
@@ -108,7 +112,7 @@ pub fn compute_position_margin_batch(
     }).collect();
     let parsed = parsed?;
     let results = py.allow_threads(|| mg::compute_position_margin_batch(&parsed));
-    Ok(results.into_iter().map(|m| m.into_tuple()).collect())
+    Ok(results.into_iter().map(MarginResult::into_tuple).collect())
 }
 
 #[pyfunction]

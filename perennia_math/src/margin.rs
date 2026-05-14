@@ -1,7 +1,9 @@
 //! Portfolio margin engine. Mirrors core/margin.py.
 //! SPAN-like scenario analysis: 15 spot shocks × 3 vol shocks = 45 scenarios.
 
-use crate::everlasting::{everlasting_price, DEFAULT_FUNDING_PERIOD};
+use crate::everlasting::everlasting_price;
+#[cfg(test)]
+use crate::everlasting::DEFAULT_FUNDING_PERIOD;
 use crate::types::{Leg, MarginResult, OptionType, Side};
 use rayon::prelude::*;
 
@@ -125,6 +127,7 @@ pub fn compute_position_margin(
 /// invocations, future per-account liquidation sweeps) so the global pool
 /// isn't asked to nest work-steal.
 #[must_use]
+#[allow(dead_code, reason = "dormant API: kept available for future outer-parallel callers (risk service per-account sweep). Verified by the `inner_matches_parallel_position_margin` test.")]
 pub(crate) fn compute_position_margin_inner(
     s: f64,
     k: f64,
@@ -262,9 +265,8 @@ pub fn compute_spread_margin(
         grid.push(leg.strike * 0.95);
         grid.push(leg.strike * 1.05);
     }
-    for x in -50..=50 {
-        #[allow(clippy::cast_precision_loss, reason = "x in -50..=50, lossless to f64")]
-        let mult = 1.0 + (x as f64) * 0.01;
+    for x in -50_i32..=50 {
+        let mult = 1.0 + f64::from(x) * 0.01;
         grid.push(s * mult);
     }
     grid.retain(|&p| p > 0.0);
@@ -447,7 +449,7 @@ mod tests {
         let premium = everlasting_price(s, k, sigma, r, f, OptionType::Call, 50) * size;
         assert!((m.initial_margin - premium).abs() < 1e-9);
         assert!((m.maintenance_margin - 0.75 * premium).abs() < 1e-9);
-        assert_eq!(m.is_defined_risk, true);
+        assert!(m.is_defined_risk);
         assert_eq!(m.worst_scenario, "premium_paid");
         assert_eq!(m.max_loss, Some(premium));
     }
@@ -470,16 +472,17 @@ mod tests {
         let m = compute_position_margin(
             50000.0, 50000.0, 0.6, 1.0, OptionType::Call, false, 0.0, DEFAULT_FUNDING_PERIOD, 0.75,
         );
-        let expected_initial = 39827.72317800286_f64;
-        assert!((m.initial_margin - expected_initial).abs() < 1e-6,
-            "initial_margin: {} vs {}", m.initial_margin, expected_initial);
-        assert_eq!(m.is_defined_risk, false);
+        let expected_initial = 39_827.723_178_002_86_f64;
+        let got = m.initial_margin;
+        assert!((got - expected_initial).abs() < 1e-6,
+            "initial_margin: {got} vs {expected_initial}");
+        assert!(!m.is_defined_risk);
         assert_eq!(m.max_loss, None);
     }
 
     #[test]
     fn short_position_margin_floor_applied_for_deep_otm() {
-        let s = 100000.0; let k = 30000.0; let sigma = 0.4;
+        let s = 100_000.0; let k = 30_000.0; let sigma = 0.4;
         let m = compute_position_margin(s, k, sigma, 1.0, OptionType::Put, false, 0.0, DEFAULT_FUNDING_PERIOD, 0.75);
         let floor = 0.05 * 1.0 * s.max(k);
         assert!(m.initial_margin >= floor - 1e-6);
@@ -494,14 +497,16 @@ mod tests {
         let cases = [
             (50000.0, 50000.0, 0.6, 1.0, OptionType::Call, false),
             (50000.0, 45000.0, 0.6, 2.0, OptionType::Put, false),
-            (100000.0, 30000.0, 0.4, 1.0, OptionType::Put, false),  // floor case
+            (100_000.0, 30_000.0, 0.4, 1.0, OptionType::Put, false),  // floor case
             (50000.0, 50000.0, 0.6, 1.5, OptionType::Call, true),    // long premium path
         ];
         for &(s, k, sig, sz, ot, il) in &cases {
+            let inputs = (s, k, sig, sz, ot, il);
             let par = compute_position_margin(s, k, sig, sz, ot, il, 0.0, DEFAULT_FUNDING_PERIOD, 0.75);
             let seq = compute_position_margin_inner(s, k, sig, sz, ot, il, 0.0, DEFAULT_FUNDING_PERIOD, 0.75);
-            assert!((par.initial_margin - seq.initial_margin).abs() < 1e-12,
-                "case {:?}: par={} seq={}", (s, k, sig, sz, ot, il), par.initial_margin, seq.initial_margin);
+            let (par_im, seq_im) = (par.initial_margin, seq.initial_margin);
+            assert!((par_im - seq_im).abs() < 1e-12,
+                "case {inputs:?}: par={par_im} seq={seq_im}");
             assert!((par.maintenance_margin - seq.maintenance_margin).abs() < 1e-12);
             assert_eq!(par.is_defined_risk, seq.is_defined_risk);
             assert_eq!(par.max_loss, seq.max_loss);
@@ -522,8 +527,9 @@ mod tests {
         assert_eq!(batch.len(), positions.len());
         for (i, &(s, k, sig, sz, ot, il)) in positions.iter().enumerate() {
             let single = compute_position_margin(s, k, sig, sz, ot, il, 0.0, DEFAULT_FUNDING_PERIOD, 0.75);
-            assert!((batch[i].initial_margin - single.initial_margin).abs() < 1e-10,
-                "batch[{}] disagrees: {} vs {}", i, batch[i].initial_margin, single.initial_margin);
+            let (batch_im, single_im) = (batch[i].initial_margin, single.initial_margin);
+            assert!((batch_im - single_im).abs() < 1e-10,
+                "batch[{i}] disagrees: {batch_im} vs {single_im}");
             assert_eq!(batch[i].is_defined_risk, single.is_defined_risk);
         }
     }
@@ -536,10 +542,11 @@ mod tests {
             Leg { strike: 55000.0, option_type: OptionType::Call, side: Side::Short, size: 1.0 },
         ];
         let m = compute_spread_margin(50000.0, 0.6, &legs, 0.0, DEFAULT_FUNDING_PERIOD, 0.75);
-        let expected_initial = 172.27682199710915_f64;
-        assert!((m.initial_margin - expected_initial).abs() < 1e-6,
-            "initial: {} vs {}", m.initial_margin, expected_initial);
-        assert_eq!(m.is_defined_risk, true);
+        let expected_initial = 172.276_821_997_109_15_f64;
+        let got = m.initial_margin;
+        assert!((got - expected_initial).abs() < 1e-6,
+            "initial: {got} vs {expected_initial}");
+        assert!(m.is_defined_risk);
     }
 
     #[test]
@@ -556,7 +563,7 @@ mod tests {
         // Looser maintenance lets the position survive longer → higher spot
         // before liquidation for a short call.
         assert!(liq_loose >= liq_default,
-            "looser maintenance should not liquidate earlier: default={}, loose={}", liq_default, liq_loose);
+            "looser maintenance should not liquidate earlier: default={liq_default}, loose={liq_loose}");
     }
 
     #[test]
@@ -579,6 +586,6 @@ mod tests {
         );
         // Already insolvent at spot: bisection returns spot as the liq price.
         let p = r.expect("expected a liquidation price for an insolvent short call");
-        assert!((p - 50000.0).abs() < 1.0, "short call liq price {} should equal spot", p);
+        assert!((p - 50000.0).abs() < 1.0, "short call liq price {p} should equal spot");
     }
 }

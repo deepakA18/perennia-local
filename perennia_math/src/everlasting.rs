@@ -133,14 +133,14 @@ mod tests {
     fn weights_sum_close_to_one() {
         // Σ (1/2)^n for n=1..50 ≈ 1 - (1/2)^50 ≈ 1 - 8.88e-16
         let sum: f64 = WEIGHTS.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-15, "weight sum {} differs from 1", sum);
+        assert!((sum - 1.0).abs() < 1e-15, "weight sum {sum} differs from 1");
     }
 
     #[test]
     fn everlasting_price_atm_call_matches_python_reference() {
         let p = everlasting_price(50000.0, 50000.0, 0.6, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Call, DEFAULT_N_TERMS);
-        let expected = 172.27682199710915_f64;
-        assert!((p - expected).abs() < 1e-9, "got {}, expected {}", p, expected);
+        let expected = 172.276_821_997_109_15_f64;
+        assert!((p - expected).abs() < 1e-9, "got {p}, expected {expected}");
     }
 
     #[test]
@@ -154,10 +154,11 @@ mod tests {
         let (p, g) = everlasting_price_and_greeks(
             50000.0, 50000.0, 0.6, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Call, DEFAULT_N_TERMS,
         );
-        let exp_price = 172.27682199710915_f64;
-        let exp_delta = 0.5017227682199707_f64;
-        assert!((p - exp_price).abs() < 1e-9, "price {} vs {}", p, exp_price);
-        assert!((g.delta - exp_delta).abs() < 1e-10, "delta {} vs {}", g.delta, exp_delta);
+        let exp_price = 172.276_821_997_109_15_f64;
+        let exp_delta = 0.501_722_768_219_970_7_f64;
+        assert!((p - exp_price).abs() < 1e-9, "price {p} vs {exp_price}");
+        let delta = g.delta;
+        assert!((delta - exp_delta).abs() < 1e-10, "delta {delta} vs {exp_delta}");
         assert!(g.gamma > 0.0);
         assert!(g.theta < 0.0);
         assert!(g.vega > 0.0);
@@ -176,14 +177,14 @@ mod tests {
     fn funding_rate_atm_call_matches_python_reference() {
         // mark = price computed above; payoff_atm = 0; raw_rate = mark / 24
         // capped at 0.5% * K (default 50 bps).
-        let mark = 172.27682199710915_f64;
+        let mark = 172.276_821_997_109_15_f64;
         let s = 50000.0; let k = 50000.0;
         let fr = funding_rate(mark, s, k, OptionType::Call, 0.005);
         // raw_rate = 172.27.. / 24 ≈ 7.1782
         let raw = mark / 24.0;
         let cap = 0.005 * k; // 250
         let expected = raw.max(-cap).min(cap);
-        assert!((fr - expected).abs() < 1e-12, "got {}, expected {}", fr, expected);
+        assert!((fr - expected).abs() < 1e-12, "got {fr}, expected {expected}");
     }
 
     #[test]

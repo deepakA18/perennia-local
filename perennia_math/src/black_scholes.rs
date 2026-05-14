@@ -303,7 +303,7 @@ mod tests {
         // S=50000 K=50000 T=1/8760 (1 hour) sigma=0.6 r=0
         let p = bs_price(50000.0, 50000.0, 1.0 / 8760.0, 0.6, 0.0, OptionType::Call);
         let expected = 127.872_902_723_338_48_f64;
-        assert!((p - expected).abs() < 1e-10, "got {}, expected {}", p, expected);
+        assert!((p - expected).abs() < 1e-10, "got {p}, expected {expected}");
     }
 
     #[test]
@@ -339,7 +339,7 @@ mod tests {
         let p = bs_price(s, k, t, sigma, r, OptionType::Put);
         let parity_lhs = c - p;
         let parity_rhs = s - k * (-r * t).exp();
-        assert!((parity_lhs - parity_rhs).abs() < 1e-9, "parity violated: {} vs {}", parity_lhs, parity_rhs);
+        assert!((parity_lhs - parity_rhs).abs() < 1e-9, "parity violated: {parity_lhs} vs {parity_rhs}");
     }
 
     #[test]
@@ -347,16 +347,17 @@ mod tests {
         // Reference values from core/black_scholes.py:
         // S=50000 K=50000 T=1/8760 sigma=0.6 r=0 type=CALL
         let g = bs_greeks(50000.0, 50000.0, 1.0 / 8760.0, 0.6, 0.0, OptionType::Call);
-        let exp_delta = 0.5012787290272334_f64;
-        let exp_gamma = 0.0012446253240829398_f64;
-        let exp_theta_per_hour = -63.9362324015209_f64;
-        let exp_vega = 2.1312077467173625_f64;
-        let exp_rho = 0.028465825968765218_f64;
-        assert!((g.delta - exp_delta).abs() < 1e-10, "delta: {} vs {}", g.delta, exp_delta);
-        assert!((g.gamma - exp_gamma).abs() < 1e-12, "gamma: {} vs {}", g.gamma, exp_gamma);
-        assert!((g.theta - exp_theta_per_hour).abs() < 1e-9, "theta: {} vs {}", g.theta, exp_theta_per_hour);
-        assert!((g.vega - exp_vega).abs() < 1e-7, "vega: {} vs {}", g.vega, exp_vega);
-        assert!((g.rho - exp_rho).abs() < 1e-12, "rho: {} vs {}", g.rho, exp_rho);
+        let exp_delta = 0.501_278_729_027_233_4_f64;
+        let exp_gamma = 0.001_244_625_324_082_939_8_f64;
+        let exp_theta_per_hour = -63.936_232_401_520_9_f64;
+        let exp_vega = 2.131_207_746_717_362_5_f64;
+        let exp_rho = 0.028_465_825_968_765_218_f64;
+        let Greeks { delta, gamma, theta, vega, rho } = g;
+        assert!((delta - exp_delta).abs() < 1e-10, "delta: {delta} vs {exp_delta}");
+        assert!((gamma - exp_gamma).abs() < 1e-12, "gamma: {gamma} vs {exp_gamma}");
+        assert!((theta - exp_theta_per_hour).abs() < 1e-9, "theta: {theta} vs {exp_theta_per_hour}");
+        assert!((vega - exp_vega).abs() < 1e-7, "vega: {vega} vs {exp_vega}");
+        assert!((rho - exp_rho).abs() < 1e-12, "rho: {rho} vs {exp_rho}");
     }
 
     #[test]
@@ -399,13 +400,14 @@ mod tests {
             (100.0, 0.0, 0.5, 0.5, 0.0, OptionType::Put),
         ];
         for &(s, k, t, sigma, r, ot) in &cases {
+            let inputs = (s, k, t, sigma, r, ot);
             let (p_combined, g_combined) = bs_price_and_greeks(s, k, t, sigma, r, ot);
             let p_sep = bs_price(s, k, t, sigma, r, ot);
             let g_sep = bs_greeks(s, k, t, sigma, r, ot);
             assert_eq!(p_combined.to_bits(), p_sep.to_bits(),
-                "price bits differ for {:?}: combined={} separate={}", (s, k, t, sigma, r, ot), p_combined, p_sep);
+                "price bits differ for {inputs:?}: combined={p_combined} separate={p_sep}");
             assert_eq!(g_combined, g_sep,
-                "greeks differ for {:?}: combined={:?} separate={:?}", (s, k, t, sigma, r, ot), g_combined, g_sep);
+                "greeks differ for {inputs:?}: combined={g_combined:?} separate={g_sep:?}");
         }
     }
 
@@ -415,7 +417,7 @@ mod tests {
         let s = 100.0; let k = 100.0; let t = 0.25; let sigma_true = 0.55; let r = 0.0;
         let price = bs_price(s, k, t, sigma_true, r, OptionType::Call);
         let recovered = implied_vol(price, s, k, t, r, OptionType::Call, 0.5).unwrap();
-        assert!((recovered - sigma_true).abs() < 1e-7, "iv={}, true={}", recovered, sigma_true);
+        assert!((recovered - sigma_true).abs() < 1e-7, "iv={recovered}, true={sigma_true}");
     }
 
     #[test]
