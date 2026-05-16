@@ -56,3 +56,6 @@ perennia_math/target/
 *.so
 *.whl
 .claude/
+
+# Internal docs / AI-authored plans + specs — not for public repo
+docs/
