@@ -1,14 +1,19 @@
-//! PyO3 wrapper layer. Each kernel function is exposed as a #[pyfunction].
-//! GIL is released across the call body via py.allow_threads(...).
-//! Returns are tuples — Python wrapper code reconstructs core.types
-//! dataclasses. See spec section "API surface (PyO3 boundary)".
+//! Python FFI layer. Each kernel function is exposed as a `#[pyfunction]`;
+//! the GIL is released across the call body via `py.allow_threads(...)`.
+//! Returns are tuples — Python wrapper code reconstructs `core.types`
+//! dataclasses.
+//!
+//! Python-facing signatures here are the crate's external API surface and
+//! must remain byte-stable. Internal Rust callers should use the kernel
+//! functions in `perennia_math::*` or `perennia_math::prelude::*` directly,
+//! not this module.
 
 use pyo3::prelude::*;
 
 use crate::black_scholes as bs;
 use crate::everlasting as ev;
 use crate::margin as mg;
-use crate::margin::PositionMarginInput;
+use crate::margin::PositionMarginInputs;
 use crate::types::{Leg, MarginResult, OptionType, Side};
 
 fn parse_option_type(s: &str) -> PyResult<OptionType> {
@@ -54,14 +59,14 @@ pub fn implied_vol(py: Python<'_>, price: f64, s: f64, k: f64, t: f64, r: f64, o
 }
 
 #[pyfunction]
-#[pyo3(signature = (s, k, sigma, r=0.0, f=ev::DEFAULT_FUNDING_PERIOD, option_type="call", n_terms=50))]
+#[pyo3(signature = (s, k, sigma, r=0.0, f=crate::constants::DEFAULT_FUNDING_PERIOD, option_type="call", n_terms=50))]
 pub fn everlasting_price(py: Python<'_>, s: f64, k: f64, sigma: f64, r: f64, f: f64, option_type: &str, n_terms: usize) -> PyResult<f64> {
     let ot = parse_option_type(option_type)?;
     Ok(py.allow_threads(|| ev::everlasting_price(s, k, sigma, r, f, ot, n_terms)))
 }
 
 #[pyfunction]
-#[pyo3(signature = (s, k, sigma, r=0.0, f=ev::DEFAULT_FUNDING_PERIOD, option_type="call", n_terms=50))]
+#[pyo3(signature = (s, k, sigma, r=0.0, f=crate::constants::DEFAULT_FUNDING_PERIOD, option_type="call", n_terms=50))]
 pub fn everlasting_greeks(py: Python<'_>, s: f64, k: f64, sigma: f64, r: f64, f: f64, option_type: &str, n_terms: usize) -> PyResult<(f64, f64, f64, f64, f64)> {
     let ot = parse_option_type(option_type)?;
     let g = py.allow_threads(|| ev::everlasting_greeks(s, k, sigma, r, f, ot, n_terms));
@@ -69,7 +74,7 @@ pub fn everlasting_greeks(py: Python<'_>, s: f64, k: f64, sigma: f64, r: f64, f:
 }
 
 #[pyfunction]
-#[pyo3(signature = (s, k, sigma, r=0.0, f=ev::DEFAULT_FUNDING_PERIOD, option_type="call", n_terms=50))]
+#[pyo3(signature = (s, k, sigma, r=0.0, f=crate::constants::DEFAULT_FUNDING_PERIOD, option_type="call", n_terms=50))]
 pub fn everlasting_price_and_greeks(py: Python<'_>, s: f64, k: f64, sigma: f64, r: f64, f: f64, option_type: &str, n_terms: usize) -> PyResult<(f64, (f64, f64, f64, f64, f64))> {
     let ot = parse_option_type(option_type)?;
     let (p, g) = py.allow_threads(|| ev::everlasting_price_and_greeks(s, k, sigma, r, f, ot, n_terms));
@@ -84,10 +89,12 @@ pub fn funding_rate(py: Python<'_>, mark: f64, s: f64, k: f64, option_type: &str
 }
 
 #[pyfunction]
-#[pyo3(signature = (s, k, sigma, size, option_type, is_long, r=0.0, f=ev::DEFAULT_FUNDING_PERIOD, maintenance_pct=0.75))]
+#[pyo3(signature = (s, k, sigma, size, option_type, is_long, r=0.0, f=crate::constants::DEFAULT_FUNDING_PERIOD, maintenance_pct=crate::constants::DEFAULT_MAINTENANCE_PCT))]
+#[allow(clippy::similar_names, reason = "`side` (long/short) and `size` (position magnitude) are distinct domain concepts that happen to share a 3-letter prefix")]
 pub fn compute_position_margin(py: Python<'_>, s: f64, k: f64, sigma: f64, size: f64, option_type: &str, is_long: bool, r: f64, f: f64, maintenance_pct: f64) -> PyResult<(f64, f64, String, bool, Option<f64>)> {
     let ot = parse_option_type(option_type)?;
-    let m = py.allow_threads(|| mg::compute_position_margin(s, k, sigma, size, ot, is_long, r, f, maintenance_pct));
+    let side = if is_long { Side::Long } else { Side::Short };
+    let m = py.allow_threads(|| mg::compute_position_margin(s, k, sigma, size, ot, side, r, f, maintenance_pct));
     Ok(m.into_tuple())
 }
 
@@ -103,11 +110,12 @@ pub fn compute_position_margin_batch(
     py: Python<'_>,
     inputs: Vec<(f64, f64, f64, f64, String, bool, f64, f64, f64)>,
 ) -> PyResult<Vec<(f64, f64, String, bool, Option<f64>)>> {
-    let parsed: PyResult<Vec<PositionMarginInput>> = inputs.into_iter().map(|(s, k, sigma, size, ot_s, is_long, r, f, maintenance_pct)| {
-        Ok(PositionMarginInput {
+    let parsed: PyResult<Vec<PositionMarginInputs>> = inputs.into_iter().map(|(s, k, sigma, size, ot_s, is_long, r, f, maintenance_pct)| {
+        Ok(PositionMarginInputs {
             s, k, sigma, size,
             option_type: parse_option_type(&ot_s)?,
-            is_long, r, f, maintenance_pct,
+            side: if is_long { Side::Long } else { Side::Short },
+            r, f, maintenance_pct,
         })
     }).collect();
     let parsed = parsed?;
@@ -116,7 +124,7 @@ pub fn compute_position_margin_batch(
 }
 
 #[pyfunction]
-#[pyo3(signature = (s, sigma, legs, r=0.0, f=ev::DEFAULT_FUNDING_PERIOD, maintenance_pct=0.75))]
+#[pyo3(signature = (s, sigma, legs, r=0.0, f=crate::constants::DEFAULT_FUNDING_PERIOD, maintenance_pct=crate::constants::DEFAULT_MAINTENANCE_PCT))]
 pub fn compute_spread_margin(py: Python<'_>, s: f64, sigma: f64, legs: Vec<(f64, String, String, f64)>, r: f64, f: f64, maintenance_pct: f64) -> PyResult<(f64, f64, String, bool, Option<f64>)> {
     let parsed: PyResult<Vec<Leg>> = legs.into_iter().map(|(strike, ot, side, size)| {
         Ok(Leg {
@@ -132,8 +140,10 @@ pub fn compute_spread_margin(py: Python<'_>, s: f64, sigma: f64, legs: Vec<(f64,
 }
 
 #[pyfunction]
-#[pyo3(signature = (s, k, sigma, size, option_type, is_long, equity, maintenance_pct=0.75, r=0.0, f=ev::DEFAULT_FUNDING_PERIOD))]
+#[pyo3(signature = (s, k, sigma, size, option_type, is_long, equity, maintenance_pct=crate::constants::DEFAULT_MAINTENANCE_PCT, r=0.0, f=crate::constants::DEFAULT_FUNDING_PERIOD))]
+#[allow(clippy::similar_names, reason = "`side` (long/short) and `size` (position magnitude) are distinct domain concepts that happen to share a 3-letter prefix")]
 pub fn liquidation_price(py: Python<'_>, s: f64, k: f64, sigma: f64, size: f64, option_type: &str, is_long: bool, equity: f64, maintenance_pct: f64, r: f64, f: f64) -> PyResult<Option<f64>> {
     let ot = parse_option_type(option_type)?;
-    Ok(py.allow_threads(|| mg::liquidation_price(s, k, sigma, size, ot, is_long, equity, maintenance_pct, r, f)))
+    let side = if is_long { Side::Long } else { Side::Short };
+    Ok(py.allow_threads(|| mg::liquidation_price(s, k, sigma, size, ot, side, equity, maintenance_pct, r, f)))
 }
