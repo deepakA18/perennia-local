@@ -2,25 +2,60 @@
 //! V_∞ = Σ_{n=1}^{N} (1/2)^n · BS(T = n·f)
 
 use crate::black_scholes::{bs_greeks, bs_price, bs_price_and_greeks, intrinsic};
+use crate::constants::{
+    DEFAULT_EVERLASTING_N_TERMS, DEFAULT_FUNDING_PERIOD, EVERLASTING_WEIGHTS,
+    FUNDING_PERIODS_PER_DAY,
+};
 use crate::types::{Greeks, OptionType};
 
-pub const HOURS_PER_YEAR: f64 = 8760.0;
-pub const FUNDING_PERIODS_PER_DAY: f64 = 24.0;
-pub const DEFAULT_FUNDING_PERIOD: f64 = 1.0 / HOURS_PER_YEAR;
-pub const DEFAULT_N_TERMS: usize = 50;
+/// Everlasting-option input bundle for high-level entry points.
+#[derive(Clone, Copy, Debug)]
+pub struct EverlastingInputs {
+    pub s: f64,
+    pub k: f64,
+    pub sigma: f64,
+    pub r: f64,
+    pub f: f64,
+    pub option_type: OptionType,
+    pub n_terms: usize,
+}
 
-/// Geometric weights: (1/2)^n for n = 1..=50. Const, computed at compile time.
-pub const WEIGHTS: [f64; DEFAULT_N_TERMS] = {
-    let mut w = [0.0_f64; DEFAULT_N_TERMS];
-    let mut n = 1usize;
-    let mut pow = 0.5_f64;
-    while n <= DEFAULT_N_TERMS {
-        w[n - 1] = pow;
-        pow *= 0.5;
-        n += 1;
+impl EverlastingInputs {
+    /// Construct with crate defaults applied to `f` (= `DEFAULT_FUNDING_PERIOD`,
+    /// one hour) and `n_terms` (= `DEFAULT_EVERLASTING_N_TERMS`, 50 series terms).
+    /// Use the struct literal `EverlastingInputs { … }` directly if you need
+    /// to override either default.
+    #[inline]
+    #[must_use]
+    pub fn with_defaults(
+        s: f64, k: f64, sigma: f64, r: f64, option_type: OptionType,
+    ) -> Self {
+        Self {
+            s, k, sigma, r,
+            f: DEFAULT_FUNDING_PERIOD,
+            option_type,
+            n_terms: DEFAULT_EVERLASTING_N_TERMS,
+        }
     }
-    w
-};
+
+    #[inline]
+    #[must_use]
+    pub fn price(self) -> f64 {
+        everlasting_price(self.s, self.k, self.sigma, self.r, self.f, self.option_type, self.n_terms)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn greeks(self) -> Greeks {
+        everlasting_greeks(self.s, self.k, self.sigma, self.r, self.f, self.option_type, self.n_terms)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn price_and_greeks(self) -> (f64, Greeks) {
+        everlasting_price_and_greeks(self.s, self.k, self.sigma, self.r, self.f, self.option_type, self.n_terms)
+    }
+}
 
 /// V_∞ = Σ_{n=1}^{N} (1/2)^n · BS(T = n·f)
 #[inline]
@@ -34,10 +69,10 @@ pub fn everlasting_price(
     option_type: OptionType,
     n_terms: usize,
 ) -> f64 {
-    let n = n_terms.min(DEFAULT_N_TERMS);
+    let n = n_terms.min(DEFAULT_EVERLASTING_N_TERMS);
     let mut acc = 0.0;
-    for (i, &weight) in WEIGHTS[..n].iter().enumerate() {
-        #[allow(clippy::cast_precision_loss, reason = "i < DEFAULT_N_TERMS = 50")]
+    for (i, &weight) in EVERLASTING_WEIGHTS[..n].iter().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "i < DEFAULT_EVERLASTING_N_TERMS = 50")]
         let t = (i + 1) as f64 * f;
         acc += weight * bs_price(s, k, t, sigma, r, option_type);
     }
@@ -55,12 +90,12 @@ pub fn everlasting_greeks(
     option_type: OptionType,
     n_terms: usize,
 ) -> Greeks {
-    let n = n_terms.min(DEFAULT_N_TERMS);
+    let n = n_terms.min(DEFAULT_EVERLASTING_N_TERMS);
     let mut delta = 0.0; let mut gamma = 0.0; let mut theta = 0.0;
     let mut vega = 0.0; let mut rho = 0.0;
     for i in 0..n {
-        let w = WEIGHTS[i];
-        #[allow(clippy::cast_precision_loss, reason = "i < DEFAULT_N_TERMS = 50")]
+        let w = EVERLASTING_WEIGHTS[i];
+        #[allow(clippy::cast_precision_loss, reason = "i < DEFAULT_EVERLASTING_N_TERMS = 50")]
         let t = (i + 1) as f64 * f;
         let g = bs_greeks(s, k, t, sigma, r, option_type);
         delta += w * g.delta;
@@ -88,13 +123,13 @@ pub fn everlasting_price_and_greeks(
     option_type: OptionType,
     n_terms: usize,
 ) -> (f64, Greeks) {
-    let n = n_terms.min(DEFAULT_N_TERMS);
+    let n = n_terms.min(DEFAULT_EVERLASTING_N_TERMS);
     let mut price = 0.0;
     let mut delta = 0.0; let mut gamma = 0.0; let mut theta = 0.0;
     let mut vega = 0.0; let mut rho = 0.0;
     for i in 0..n {
-        let w = WEIGHTS[i];
-        #[allow(clippy::cast_precision_loss, reason = "i < DEFAULT_N_TERMS = 50")]
+        let w = EVERLASTING_WEIGHTS[i];
+        #[allow(clippy::cast_precision_loss, reason = "i < DEFAULT_EVERLASTING_N_TERMS = 50")]
         let t = (i + 1) as f64 * f;
         let (p, g) = bs_price_and_greeks(s, k, t, sigma, r, option_type);
         price += w * p;
@@ -130,29 +165,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weights_sum_close_to_one() {
-        // Σ (1/2)^n for n=1..50 ≈ 1 - (1/2)^50 ≈ 1 - 8.88e-16
-        let sum: f64 = WEIGHTS.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-15, "weight sum {sum} differs from 1");
-    }
-
-    #[test]
     fn everlasting_price_atm_call_matches_python_reference() {
-        let p = everlasting_price(50000.0, 50000.0, 0.6, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Call, DEFAULT_N_TERMS);
+        let p = everlasting_price(50000.0, 50000.0, 0.6, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Call, DEFAULT_EVERLASTING_N_TERMS);
         let expected = 172.276_821_997_109_15_f64;
         assert!((p - expected).abs() < 1e-9, "got {p}, expected {expected}");
     }
 
     #[test]
     fn everlasting_price_otm_put_positive() {
-        let p = everlasting_price(50000.0, 40000.0, 0.6, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Put, DEFAULT_N_TERMS);
+        let p = everlasting_price(50000.0, 40000.0, 0.6, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Put, DEFAULT_EVERLASTING_N_TERMS);
         assert!(p > 0.0);
     }
 
     #[test]
     fn everlasting_price_and_greeks_atm_call_matches_python_reference() {
         let (p, g) = everlasting_price_and_greeks(
-            50000.0, 50000.0, 0.6, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Call, DEFAULT_N_TERMS,
+            50000.0, 50000.0, 0.6, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Call, DEFAULT_EVERLASTING_N_TERMS,
         );
         let exp_price = 172.276_821_997_109_15_f64;
         let exp_delta = 0.501_722_768_219_970_7_f64;
@@ -167,8 +195,8 @@ mod tests {
     #[test]
     fn everlasting_greeks_call_gamma_equals_put_gamma() {
         let s = 50000.0; let k = 49000.0; let sigma = 0.6;
-        let g_call = everlasting_greeks(s, k, sigma, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Call, DEFAULT_N_TERMS);
-        let g_put = everlasting_greeks(s, k, sigma, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Put, DEFAULT_N_TERMS);
+        let g_call = everlasting_greeks(s, k, sigma, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Call, DEFAULT_EVERLASTING_N_TERMS);
+        let g_put = everlasting_greeks(s, k, sigma, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Put, DEFAULT_EVERLASTING_N_TERMS);
         assert!((g_call.gamma - g_put.gamma).abs() < 1e-12);
         assert!((g_call.vega - g_put.vega).abs() < 1e-12);
     }
@@ -193,5 +221,18 @@ mod tests {
         let cap = 0.005 * 1000.0;
         let fr = funding_rate(1_000_000.0, 100.0, 1000.0, OptionType::Call, 0.005);
         assert!((fr - cap).abs() < 1e-12);
+    }
+
+    #[test]
+    fn everlasting_inputs_struct_matches_positional() {
+        let inputs = EverlastingInputs::with_defaults(
+            50000.0, 50000.0, 0.6, 0.0, OptionType::Call,
+        );
+        let p_struct = inputs.price();
+        let p_pos = everlasting_price(
+            50000.0, 50000.0, 0.6, 0.0, DEFAULT_FUNDING_PERIOD, OptionType::Call,
+            DEFAULT_EVERLASTING_N_TERMS,
+        );
+        assert_eq!(p_struct.to_bits(), p_pos.to_bits());
     }
 }

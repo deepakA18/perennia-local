@@ -3,9 +3,7 @@ import { useMountEffect } from './hooks/useMountEffect';
 import { ArrowRight, Sun, Moon } from 'lucide-react';
 import { useThemeStore } from './ThemeContext';
 
-const GITHUB_URL = 'https://github.com/Aditya-dom/Perennia';
 const X_URL = 'https://x.com/perennia_fi';
-const DOCS_URL = 'https://github.com/Aditya-dom/Perennia#readme';
 
 /* ── Constants ── */
 const CYAN = '#00e5ff';
@@ -206,15 +204,6 @@ export default function LandingPage() {
           </a>
           <div style={{ flex:1 }}/>
           <div className="lp-nav" style={{ display:'flex', alignItems:'center', gap:4 }}>
-            {[
-              { label:'Docs', href:DOCS_URL, external:true },
-              { label:'GitHub', href:GITHUB_URL, external:true },
-            ].map(l=>(
-              <a key={l.label} href={l.href} {...(l.external ? { target:'_blank', rel:'noreferrer' } : {})} className="nav-link" style={{
-                fontFamily:BODY, fontSize:13, fontWeight:500, color:t.dim, textDecoration:'none',
-                padding:'6px 12px', transition:'color 0.2s',
-              }}>{l.label}</a>
-            ))}
             <button onClick={toggle} className="theme-tog" aria-label="Toggle theme" style={{
               background:'none', border:`1px solid ${t.border}`, borderRadius:0,
               width:34, height:34, display:'flex', alignItems:'center', justifyContent:'center',
@@ -375,9 +364,6 @@ export default function LandingPage() {
           </a>
           <div style={{ display:'flex', justifyContent:'center', gap:18, flexWrap:'wrap' }}>
             {[
-              { label:'Docs', href:DOCS_URL, external:true },
-              { label:'GitHub', href:GITHUB_URL, external:true },
-              { label:'Discord', href:'#' },
               { label:'X', href:X_URL, external:true },
             ].map(l=>(
               <a key={l.label} href={l.href} {...(l.external ? { target:'_blank', rel:'noreferrer' } : {})} className="f-link" style={{

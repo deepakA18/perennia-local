@@ -1,30 +1,26 @@
 use pyo3::prelude::*;
 
 mod black_scholes;
+pub mod constants;
 mod everlasting;
+mod ffi;
 mod margin;
-mod pybind;
+mod math;
+pub mod prelude;
+mod solver;
 pub mod types;
 
 // Native (non-PyO3) re-exports for downstream Rust callers and benchmarks.
-pub use black_scholes::{
-    bs_price as bs_price_native,
-    bs_greeks as bs_greeks_native,
-    implied_vol as implied_vol_native,
-};
+pub use black_scholes::{bs_price, bs_greeks, bs_price_and_greeks, implied_vol, intrinsic, BsInputs};
 pub use everlasting::{
-    everlasting_price as everlasting_price_native,
-    everlasting_greeks as everlasting_greeks_native,
-    everlasting_price_and_greeks as everlasting_price_and_greeks_native,
-    funding_rate as funding_rate_native,
+    everlasting_price, everlasting_greeks, everlasting_price_and_greeks, funding_rate,
+    EverlastingInputs,
 };
 pub use margin::{
-    compute_position_margin as compute_position_margin_native,
-    compute_position_margin_batch as compute_position_margin_batch_native,
-    compute_spread_margin as compute_spread_margin_native,
-    liquidation_price as liquidation_price_native,
+    compute_position_margin, compute_position_margin_batch, compute_spread_margin,
+    liquidation_price, PositionMarginInputs,
 };
-pub use margin::PositionMarginInput;
+pub use types::{Greeks, Leg, MarginResult, OptionType, Side, WorstScenario};
 
 #[pyfunction]
 fn kernel_version() -> &'static str {
@@ -34,16 +30,16 @@ fn kernel_version() -> &'static str {
 #[pymodule]
 fn perennia_math(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(kernel_version, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::bs_price, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::bs_greeks, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::implied_vol, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::everlasting_price, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::everlasting_greeks, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::everlasting_price_and_greeks, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::funding_rate, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::compute_position_margin, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::compute_position_margin_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::compute_spread_margin, m)?)?;
-    m.add_function(wrap_pyfunction!(pybind::liquidation_price, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::bs_price, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::bs_greeks, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::implied_vol, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::everlasting_price, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::everlasting_greeks, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::everlasting_price_and_greeks, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::funding_rate, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::compute_position_margin, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::compute_position_margin_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::compute_spread_margin, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::liquidation_price, m)?)?;
     Ok(())
 }
