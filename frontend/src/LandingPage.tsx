@@ -164,9 +164,9 @@ function FadeIn({ children, delay=0, y=20 }: { children:React.ReactNode; delay?:
 /* ── Feature data ── */
 const FEATURES = [
   { Art:InfinityArt, title:'Everlasting Options', desc:'No expiry, no rollovers. Positions persist with continuous funding.' },
-  { Art:SurfaceArt, title:'Real-time Greeks', desc:'Delta, gamma, theta, vega — streamed live for precision.' },
+  { Art:SurfaceArt, title:'Real-time Greeks', desc:'Delta, gamma, theta, vega streamed live for precision.' },
   { Art:ButterflyArt, title:'Multi-Leg Strategies', desc:'One-click verticals, straddles, butterflies, iron condors.' },
-  { Art:ShieldArt, title:'Non-Custodial', desc:'Your keys, your funds. Phantom, Solflare, or Privy.' },
+  { Art:ShieldArt, title:'Non-Custodial', desc:'Your keys, your funds.' },
 ];
 
 /* ═══════════════════════════════════════════════════════
@@ -291,7 +291,7 @@ export default function LandingPage() {
           </FadeIn>
           <FadeIn delay={60}>
             <p style={{ fontSize:14, color:t.dim, lineHeight:1.7, maxWidth:460, margin:'0 auto', transition:'color 0.4s' }}>
-              Since multiple expiries are no longer required, liquidity will be less fragmented. Built on Pacifica perpetuals for deep liquidity and sub-second settlement on Solana.
+              Since multiple expiries are no longer required, liquidity will be less fragmented.
             </p>
           </FadeIn>
         </section>
@@ -321,21 +321,6 @@ export default function LandingPage() {
         </section>
 
         <WaveDivider height={30} ink={artInk}/>
-
-        {/* PARTNERS */}
-        <section style={{ padding:'44px 32px', textAlign:'center' }}>
-          <FadeIn>
-            <span style={{ fontFamily:MONO, fontSize:10, color:t.ghost, letterSpacing:'0.22em', display:'block', marginBottom:28, transition:'color 0.4s' }}>BUILT ON</span>
-            <div style={{ display:'flex', justifyContent:'center', gap:'clamp(28px,5vw,56px)', flexWrap:'wrap' }}>
-              {['Solana','Pacifica','Privy'].map(n=>(
-                <span key={n} className="partner" style={{
-                  fontFamily:SERIF, fontSize:'clamp(18px,2.5vw,26px)', fontWeight:400,
-                  color:t.partnerGhost, transition:'color 0.3s', cursor:'default',
-                }}>{n}</span>
-              ))}
-            </div>
-          </FadeIn>
-        </section>
 
         {/* CTA */}
         <section style={{ padding:'32px 32px 72px', textAlign:'center' }}>
