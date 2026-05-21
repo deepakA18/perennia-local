@@ -92,7 +92,7 @@ class InviteBody(BaseModel):
 
 @router.post("/auth/invite")
 async def redeem_invite(request: Request, body: InviteBody) -> Any:
-    decision = _RATE_LIMITER.check(f"invite:{_client_key(request)}")
+    decision = await _RATE_LIMITER.acheck(f"invite:{_client_key(request)}")
     if not decision.allowed:
         return JSONResponse(
             status_code=429,

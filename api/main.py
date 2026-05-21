@@ -24,6 +24,8 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 
 import engine.state as state  # noqa: E402
+from api import events_subscriber as events_subscriber_module  # noqa: E402
+from api import snapshot as snapshot_module  # noqa: E402
 from api import ws as ws_module  # noqa: E402
 from api.auth import AuthError  # noqa: E402
 from api.deps import Components, _bootstrap_public_spots, get_components  # noqa: E402
@@ -41,7 +43,9 @@ from api.routes import (  # noqa: E402
     rpc,
     strategies,
 )
+from db.redis_client import close_redis, init_redis  # noqa: E402
 from db.session import close_engine, init_engine  # noqa: E402
+from engine.maintenance_engine import run_maintenance_loop  # noqa: E402
 from exchange.constants import DATA_REST_URL  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -90,6 +94,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Initialize database engine
     init_engine(settings.DATABASE_URL)
+
+    # Initialize Redis (optional — app continues if unreachable)
+    await init_redis(settings.REDIS_URL)
 
     if settings.DB_AUTO_CREATE:
         # Local/dev convenience mode. Production should run Alembic migrations.
@@ -238,6 +245,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         tasks.append(asyncio.create_task(_order_eval_loop(comp)))
         tasks.append(asyncio.create_task(ws_module.start_broadcast_loop(comp)))
         tasks.append(asyncio.create_task(_external_vol_loop(comp)))
+        tasks.append(asyncio.create_task(_maintenance_loop()))
+        tasks.append(asyncio.create_task(snapshot_module.start_snapshot_loop(comp)))
+        tasks.append(asyncio.create_task(events_subscriber_module.start_event_subscriber(comp)))
 
     if tasks:
         logger.info("Protocol running. Background tasks started: %s", len(tasks))
@@ -257,6 +267,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if comp.account_ws:
         await comp.account_ws.disconnect()
     await close_engine()
+    await close_redis()
     logger.info("Shutdown complete.")
 
 
@@ -541,6 +552,14 @@ async def _external_vol_loop(comp: Components) -> None:
         await asyncio.sleep(30.0)
 
 
+async def _maintenance_loop() -> None:
+    """Background maintenance: prune event tables, trim mark-sample buffers."""
+    try:
+        await run_maintenance_loop()
+    except Exception as exc:
+        report_error(exc, component="maintenance-engine", operation="run_maintenance_loop")
+
+
 def _update_vol_halt_state(comp: Components) -> None:
     if comp.risk_engine is None:
         return
@@ -581,7 +600,7 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def rate_limit_middleware(request: Request, call_next):
         key = f"{request.client.host}:{request.method}" if request.client else "unknown"
-        decision = rate_limiter.check(key)
+        decision = await rate_limiter.acheck(key)
         if not decision.allowed:
             return JSONResponse(
                 status_code=429,

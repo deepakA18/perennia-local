@@ -338,8 +338,8 @@ cp .env.example .env
 | `PRIVY_APP_ID` | Wallet integration | Privy application ID |
 | `PRIVY_APP_SECRET` | Wallet integration | Privy application secret |
 | `PRIVY_JWT_VERIFICATION_KEY` | Auth | PEM key for verifying Privy access tokens on the backend |
-| `DATABASE_URL` | Yes | Use `localhost` for local dev, `postgres` inside Docker |
-| `POSTGRES_PASSWORD` | Docker | Password for the `postgres` container |
+| `DATABASE_URL` | Yes | External Postgres (Azure Flexible Server). Include `?sslmode=require` and URL-encode any special chars in the password |
+| `REDIS_URL` | Yes | External Redis. Format: `redis://:<password>@<host>:6379/0` |
 | `BUILDER_CODE` | Pre-filled | `EVRLST` — protocol builder code on Pacifica |
 | `PACIFICA_API_URL` | Pre-filled | Testnet REST endpoint |
 | `PACIFICA_WS_URL` | Pre-filled | Testnet WebSocket endpoint |
