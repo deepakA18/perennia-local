@@ -65,7 +65,11 @@ async def _run_subscriber(r: Any, components: Any) -> None:
             "Event subscriber connected: pattern=%s + channel=%s",
             USER_EVENT_PATTERN, GLOBAL_EVENT_CHANNEL,
         )
-        async for raw in pubsub.listen():
+
+        while True:
+            raw = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+            if raw is None:
+                continue
             msg_type = raw.get("type")
             if msg_type not in ("pmessage", "message"):
                 continue

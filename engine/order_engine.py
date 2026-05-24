@@ -8,6 +8,7 @@ Durations: GTC, IOC, FOK, Day.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -91,6 +92,19 @@ class OrderEngine:
         self.get_spot_prices = get_spot_prices
         self.get_vol = get_vol
         self.quote_ttl_sec = quote_ttl_sec
+        # Per-user lock for atomic multi-leg strategy submission.
+        # Held across precheck + every leg's submit_order so that no other
+        # request from the same user (concurrent tab, retry, bot) can race
+        # in and consume the margin / OI / hedge depth that precheck just
+        # validated. Other users' submissions still progress in parallel.
+        self._user_strategy_locks: dict[str, asyncio.Lock] = {}
+
+    def _user_lock(self, user: str) -> asyncio.Lock:
+        lock = self._user_strategy_locks.get(user)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._user_strategy_locks[user] = lock
+        return lock
 
     def _margin_per_unit(self, is_long: bool, quote: OptionQuote, execution_price: float) -> float:
         """Per-unit margin reservation, side-specific.
@@ -390,6 +404,182 @@ class OrderEngine:
         # Not marketable — leave as resting order
         return await state.get_order(order.id)
 
+    async def submit_strategy(
+        self, user: str, legs: list[OrderInput],
+    ) -> list[Any]:
+        """Atomic multi-leg submit. All legs accepted or none, no orphans.
+
+        Holds a per-user `asyncio.Lock` across the entire precheck +
+        per-leg submit span. Closes the TOCTOU window that frontend-
+        sequenced legs cannot: with the legs going out as separate POSTs,
+        another request from the same user (concurrent tab, retry) could
+        consume capacity between precheck and submit. Under the lock, the
+        user's own state is frozen for the duration of the strategy.
+
+        Cross-user races (someone else eats global OI / hedge depth in the
+        same window) are still possible — global state is not lock-coverable
+        without serializing the whole exchange. The per-leg gates inside
+        submit_order re-validate and any leg that trips them gets rejected;
+        we then close the legs that already filled so the user ends up
+        all-or-nothing. The rollback closes are real market-out trades
+        (charging the spread on each leg), which is acceptable since the
+        lock makes this path rare.
+        """
+        if not legs:
+            raise TradeError("strategy must include at least one leg", "no_legs", 400)
+
+        for leg in legs:
+            leg.validate()
+            if leg.user != user:
+                raise TradeError(
+                    f"leg user mismatch: expected {user}, got {leg.user}",
+                    "user_mismatch", 400,
+                )
+
+        async with self._user_lock(user):
+            precheck = await self.precheck_batch(user, legs)
+            if not precheck.get("ok"):
+                reason = precheck.get("reason") or "precheck failed"
+                raise TradeError(reason, "strategy_precheck_failed", 400)
+
+            submitted: list[Any] = []
+            try:
+                for leg in legs:
+                    order = await self.submit_order(leg)
+                    if order is None:
+                        raise TradeError(
+                            f"leg returned no order (asset={leg.asset} strike={leg.strike})",
+                            "leg_empty_response", 500,
+                        )
+                    if getattr(order, "status", None) == state.OptionsOrderStatus.REJECTED:
+                        reason = (
+                            getattr(order, "rejection_reason", None)
+                            or getattr(order, "last_error", None)
+                            or "leg rejected"
+                        )
+                        raise TradeError(
+                            f"leg rejected ({leg.asset} {leg.strike}{leg.option_type}): {reason}",
+                            "strategy_leg_rejected", 409,
+                        )
+                    submitted.append(order)
+                return submitted
+            except Exception:
+                # Roll back already-filled legs to honor all-or-nothing.
+                # close_position only acts on positions that actually opened
+                # (market / IOC / FOK fills); resting limit orders had no
+                # position created and are cancelled instead.
+                await self._rollback_submitted_legs(submitted)
+                raise
+
+    async def close_all_positions(
+        self,
+        user: str,
+        position_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Close every open position for a user (or a specified subset).
+
+        Best-effort, NOT all-or-nothing: a failed close doesn't create
+        an orphan — the position simply stays open — so closing whatever
+        we can is strictly better than failing the whole batch. Per-
+        position results are returned so the UI can summarize partial
+        success.
+
+        Shares the per-user `_user_lock` with submit_strategy so a close-
+        all clicked while a strategy submit is in flight serializes —
+        each operation sees a consistent account snapshot.
+
+        Per-asset staleness is enforced: a position whose asset has no
+        fresh spot is skipped with status="failed" / reason="stale spot"
+        rather than closed at a potentially-bad mark.
+        """
+        async with self._user_lock(user):
+            positions = await state.get_open_positions(user=user)
+            if position_ids is not None:
+                wanted = set(position_ids)
+                positions = [p for p in positions if p.id in wanted]
+
+            results: list[dict[str, Any]] = []
+            for pos in positions:
+                spot = self.get_fresh_spot(pos.asset, self.quote_ttl_sec)
+                if spot is None:
+                    results.append({
+                        "position_id": pos.id,
+                        "status": "failed",
+                        "reason": f"stale spot for {pos.asset}",
+                    })
+                    continue
+                try:
+                    await self.options_book.close_position(
+                        position_id=pos.id,
+                        spot=spot,
+                        reason="close_all",
+                    )
+                    results.append({"position_id": pos.id, "status": "closed"})
+                except TradeError as exc:
+                    results.append({
+                        "position_id": pos.id,
+                        "status": "failed",
+                        "reason": exc.detail,
+                    })
+                except Exception as exc:
+                    logger.exception("close_all: unexpected failure on %s", pos.id)
+                    results.append({
+                        "position_id": pos.id,
+                        "status": "failed",
+                        "reason": str(exc) or "unknown error",
+                    })
+            return results
+
+    async def _rollback_submitted_legs(self, submitted: list[Any]) -> None:
+        """Close positions for filled legs; cancel any resting leg rows.
+
+        Best-effort: a rollback failure on one leg must not stop us from
+        attempting the others, and is logged for ops to investigate.
+        """
+        for order in submitted:
+            order_id = getattr(order, "id", None)
+            if order_id is None:
+                continue
+            try:
+                fills = await state.get_order_fills(order_id)
+            except AttributeError:
+                fills = []
+            position_ids = [
+                f.position_id for f in (fills or [])
+                if getattr(f, "position_id", None)
+            ]
+
+            if not position_ids:
+                try:
+                    await state.update_order(order_id, {
+                        "status": state.OptionsOrderStatus.CANCELLED,
+                        "margin_reserved": 0,
+                        "last_error": "strategy rolled back",
+                    })
+                except Exception:
+                    logger.exception("Rollback: cancel of resting order %s failed", order_id)
+                continue
+
+            for position_id in position_ids:
+                try:
+                    spot = self.get_fresh_spot(order.asset, self.quote_ttl_sec)
+                    if spot is None:
+                        logger.error(
+                            "Rollback: no fresh spot for %s; position %s left open",
+                            order.asset, position_id,
+                        )
+                        continue
+                    await self.options_book.close_position(
+                        position_id=position_id,
+                        spot=spot,
+                        reason="strategy_rollback",
+                    )
+                except Exception:
+                    logger.exception(
+                        "Rollback: close of position %s for order %s failed",
+                        position_id, order_id,
+                    )
+
     async def precheck_batch(
         self, user: str, legs: list[OrderInput],
     ) -> dict[str, Any]:
@@ -479,6 +669,34 @@ class OrderEngine:
 
             leg_delta = (1.0 if leg.is_long else -1.0) * live["quote"].greeks.delta * leg.size
             delta_by_asset[leg.asset] = delta_by_asset.get(leg.asset, 0.0) + leg_delta
+
+        # Hedge-depth gate. The single-leg submit path checks hedge availability
+        # via _get_effective_price; mirror it here so a strategy that would arm
+        # the hedge_failure circuit breaker is rejected pre-trade rather than
+        # filling some legs, failing others, and tripping a 60s global halt.
+        # Pass only the first hedge tick's worth — the engine TWAPs the rest,
+        # so requiring full incremental depth upfront would be overly strict.
+        if self.hedge_engine is not None:
+            max_per_tick = self.hedge_engine.config.max_order_size
+            for hedge_asset, delta_add in delta_by_asset.items():
+                if abs(delta_add) <= 1e-12:
+                    continue
+                first_tick = min(abs(delta_add), max_per_tick)
+                signed = first_tick if delta_add > 0 else -first_tick
+                est = await self.hedge_engine.estimate_hedge_cost(
+                    hedge_asset, signed,
+                )
+                if not est.get("available"):
+                    return {
+                        "ok": False,
+                        "reason": (
+                            f"Insufficient {hedge_asset} perp liquidity to "
+                            f"hedge this order. Reduce size or try a "
+                            f"different asset."
+                        ),
+                        "total_margin_required": 0.0,
+                        "free_margin": 0.0,
+                    }
 
         equity = await state.account_equity(user)
         position_margin = await state.total_margin_locked(user=user)

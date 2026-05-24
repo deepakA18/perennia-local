@@ -75,6 +75,7 @@ from engine.state.orders import (  # noqa: F401
     get_expired_orders,
     get_open_orders,
     get_order,
+    get_order_fills,
     get_orders,
     record_fill_and_update_order_atomic,
     total_order_margin_reserved,

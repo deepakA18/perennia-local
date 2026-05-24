@@ -51,6 +51,21 @@ export function useOptions() {
     finally { setLoading(false); }
   }, []);
 
+  const closeAllPositions = useCallback(async (params: {
+    user: string;
+    position_ids?: string[];
+  }) => {
+    setLoading(true); setError(null);
+    try {
+      return await fetchJSON<{
+        results: Array<{ position_id: string; status: 'closed' | 'failed'; reason?: string }>;
+        closed_count: number;
+        failed_count: number;
+      }>(`${API}/option/positions/close-all`, { method: 'POST', body: JSON.stringify(params) });
+    } catch (e: any) { setError(e.message); throw e; }
+    finally { setLoading(false); }
+  }, []);
+
   const submitOrder = useCallback(async (params: {
     user: string;
     asset: string;
@@ -96,6 +111,29 @@ export function useOptions() {
     finally { setLoading(false); }
   }, []);
 
+  const submitStrategy = useCallback(async (params: {
+    user: string;
+    legs: Array<{
+      asset: string;
+      strike: number;
+      option_type: string;
+      is_long: boolean;
+      size: number;
+      order_type: OrderType;
+      duration: OrderDuration;
+      limit_price?: number;
+      stop_price?: number;
+    }>;
+  }) => {
+    setLoading(true); setError(null);
+    try {
+      return await fetchJSON<{ orders: OptionsOrder[] }>(`${API}/option/strategy`, {
+        method: 'POST', body: JSON.stringify(params),
+      });
+    } catch (e: any) { setError(e.message); throw e; }
+    finally { setLoading(false); }
+  }, []);
+
   const getOrders = useCallback(async (user: string, status?: string) => {
     setLoading(true); setError(null);
     try {
@@ -126,8 +164,10 @@ export function useOptions() {
     getChain,
     openPosition,
     closePosition,
+    closeAllPositions,
     submitOrder,
     precheckBatch,
+    submitStrategy,
     getOrders,
     cancelOrder,
     analyzeStrategy,

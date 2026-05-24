@@ -668,17 +668,17 @@ def create_app() -> FastAPI:
         comp = getattr(app.state, "components", None)
 
         # Determine active math kernel
+        kernel = "python"
+        kernel_version = None
         if os.environ.get("PERENNIA_USE_RUST_MATH") == "1":
             try:
                 import perennia_math
-                kernel = "rust"
-                kernel_version = perennia_math.kernel_version()
+                kernel_version_fn = getattr(perennia_math, "kernel_version", None)
+                if kernel_version_fn is not None:
+                    kernel = "rust"
+                    kernel_version = kernel_version_fn()
             except ImportError:
-                kernel = "python"
-                kernel_version = None
-        else:
-            kernel = "python"
-            kernel_version = None
+                pass
 
         return {
             "status": "ok",

@@ -381,7 +381,7 @@ cd frontend && npm run dev   # Vite dev server on :3000
 
 ## Privy Integration
 
-Perennia uses Privy for both user authentication and wallet infrastructure, following the **master / agent wallet split** pattern (inspired by PulsarX on Hyperliquid).
+Perennia uses Privy for both user authentication and wallet infrastructure, following the **master / agent wallet split** pattern.
 
 ### Wallet Architecture
 

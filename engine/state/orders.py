@@ -167,6 +167,18 @@ async def record_fill_and_update_order_atomic(
     return order_row
 
 
+async def get_order_fills(order_id: str) -> list[OrderFill]:
+    """All OrderFill rows for an order, oldest first. Used by the strategy
+    rollback path to find which positions a leg actually opened."""
+    async with await _get_session() as session:
+        result = await session.execute(
+            select(OrderFill)
+            .where(OrderFill.order_id == order_id)
+            .order_by(OrderFill.created_at.asc())
+        )
+        return list(result.scalars().all())
+
+
 async def get_expired_orders(now: datetime | None = None) -> list[OptionsOrder]:
     now = now or datetime.utcnow()
     async with await _get_session() as session:
