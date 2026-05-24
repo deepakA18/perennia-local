@@ -129,6 +129,7 @@ function PositionsPanel({
   greeks,
   orders,
   onClose,
+  onCloseAll,
   onCancelOrder,
   asset,
 }: {
@@ -136,6 +137,7 @@ function PositionsPanel({
   greeks: PortfolioGreeks;
   orders: OptionsOrder[];
   onClose: (id: string) => void;
+  onCloseAll: () => void;
   onCancelOrder: (id: string) => void;
   asset: string;
 }) {
@@ -145,7 +147,9 @@ function PositionsPanel({
 
   // Close position confirmation
   const CONFIRM_CLOSE_KEY = 'perennia:skip_close_confirm';
+  const CONFIRM_CLOSE_ALL_KEY = 'perennia:skip_close_all_confirm';
   const [closeConfirmPos, setCloseConfirmPos] = useState<Position | null>(null);
+  const [closeAllConfirmOpen, setCloseAllConfirmOpen] = useState(false);
 
   const handleCloseClick = useCallback((pos: Position) => {
     if (shouldSkipConfirm(CONFIRM_CLOSE_KEY)) {
@@ -154,6 +158,14 @@ function PositionsPanel({
       setCloseConfirmPos(pos);
     }
   }, [onClose]);
+
+  const handleCloseAllClick = useCallback(() => {
+    if (shouldSkipConfirm(CONFIRM_CLOSE_ALL_KEY)) {
+      onCloseAll();
+    } else {
+      setCloseAllConfirmOpen(true);
+    }
+  }, [onCloseAll]);
 
   const assets = useMemo(() => {
     const map = new Map<string, { asset: string; count: number; size: number; pnl: number; delta: number }>();
@@ -242,6 +254,31 @@ function PositionsPanel({
             <span style={{ fontWeight: 700, color: greeks.net_delta >= 0 ? GREEN : RED }}>
               {fmtGreek(greeks.net_delta)}
             </span>
+            {positions.length > 1 && (
+              <button
+                onClick={handleCloseAllClick}
+                title="Close every open position"
+                style={{
+                  fontFamily: MONO, fontSize: 10, fontWeight: 700, letterSpacing: '0.06em',
+                  padding: '3px 10px', cursor: 'pointer', marginLeft: 4,
+                  background: 'transparent', color: RED,
+                  border: `1px solid rgba(255,23,68,0.35)`, borderRadius: 3,
+                  transition: 'all 0.12s',
+                }}
+                onMouseEnter={e => {
+                  const el = e.currentTarget as HTMLElement;
+                  el.style.background = 'rgba(255,23,68,0.08)';
+                  el.style.borderColor = 'rgba(255,23,68,0.55)';
+                }}
+                onMouseLeave={e => {
+                  const el = e.currentTarget as HTMLElement;
+                  el.style.background = 'transparent';
+                  el.style.borderColor = 'rgba(255,23,68,0.35)';
+                }}
+              >
+                CLOSE ALL
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -389,6 +426,25 @@ function PositionsPanel({
         onConfirm={() => { if (closeConfirmPos) onClose(closeConfirmPos.id); setCloseConfirmPos(null); }}
         onCancel={() => setCloseConfirmPos(null)}
       />
+
+      {/* Close-all confirmation dialog */}
+      <ConfirmDialog
+        open={closeAllConfirmOpen}
+        title="Close All Positions"
+        storageKey={CONFIRM_CLOSE_ALL_KEY}
+        rows={[
+          { label: 'Positions', value: String(positions.length) },
+          {
+            label: 'Total P&L',
+            value: `${totalPnl >= 0 ? '+' : ''}${fmtPrice(totalPnl)}`,
+            color: totalPnl >= 0 ? GREEN : RED,
+          },
+          { label: 'Net Δ', value: fmtGreek(greeks.net_delta) },
+        ]}
+        confirmLabel={`Close ${positions.length} Position${positions.length === 1 ? '' : 's'}`}
+        onConfirm={() => { onCloseAll(); setCloseAllConfirmOpen(false); }}
+        onCancel={() => setCloseAllConfirmOpen(false)}
+      />
     </div>
   );
 }
@@ -494,8 +550,10 @@ export default function App() {
   const {
     getChain,
     closePosition,
+    closeAllPositions,
     submitOrder,
     precheckBatch,
+    submitStrategy,
     getOrders,
     cancelOrder,
     analyzeStrategy,
@@ -732,68 +790,22 @@ export default function App() {
       return;
     }
 
-    // Combined pre-trade margin / OI / delta check. Without this,
-    // a multi-leg strategy can have leg 1 fill (consuming margin),
-    // leg 2 reject for "insufficient margin", and the rollback path
-    // can't undo a filled leg — leaving an orphan position.
-    if (request.legs.length > 1) {
-      try {
-        const precheck = await precheckBatch({
-          user: wsUser,
-          legs: request.legs.map(leg => {
-            const isLong = leg.action.startsWith('Buy');
-            const singleLeg = false;
-            const limitPrice = request.orderType === 'market'
-              ? undefined
-              : singleLeg
-                ? request.limitPrice
-                : leg.limitPrice;
-            return {
-              asset,
-              strike: leg.strike,
-              option_type: leg.optionType,
-              is_long: isLong,
-              size: request.qty * leg.qty,
-              order_type: request.orderType,
-              duration: request.duration,
-              limit_price: limitPrice,
-              stop_price: request.stopPrice,
-            };
-          }),
-        });
-        if (precheck && !precheck.ok) {
-          const msg = `Cannot place strategy: ${precheck.reason ?? 'precheck failed'}`;
-          setOrderNotice(msg);
-          toast.error(msg);
-          return;
-        }
-      } catch (e: any) {
-        const msg = `Strategy precheck failed: ${e.message ?? 'unknown error'}`;
-        setOrderNotice(msg);
-        toast.error(msg);
-        return;
-      }
-    }
-
-    const submittedOrders: OptionsOrder[] = [];
-    let failureReason: string | null = null;
-
-    for (const leg of request.legs) {
+    // Build the leg payload once, reused for single-leg submit_order
+    // and multi-leg submit_strategy. For multi-leg limit/stop-limit
+    // orders, each leg carries its own limit_price (set when the leg
+    // was added to the chain); for single-leg, the order-form's global
+    // limit_price applies.
+    const isMultiLeg = request.legs.length > 1;
+    const legPayloads = request.legs.map(leg => {
       const isLong = leg.action.startsWith('Buy');
-      const singleLeg = request.legs.length === 1;
       const limitPrice = request.orderType === 'market'
         ? undefined
-        : singleLeg
-          ? request.limitPrice
-          : leg.limitPrice;
-      if ((request.orderType === 'limit' || request.orderType === 'stop_limit') && !(limitPrice != null)) {
-        failureReason = `Missing limit price for ${leg.symbol} leg.`;
-        break;
-      }
-
-      try {
-        const order = await submitOrder({
-          user: wsUser,
+        : isMultiLeg
+          ? leg.limitPrice
+          : request.limitPrice;
+      return {
+        leg,
+        payload: {
           asset,
           strike: leg.strike,
           option_type: leg.optionType,
@@ -803,48 +815,57 @@ export default function App() {
           duration: request.duration,
           limit_price: limitPrice,
           stop_price: request.stopPrice,
-        });
-        if (!order) {
-          failureReason = `Order for ${leg.symbol} leg returned empty response.`;
-          break;
-        }
-        // A rejected order is a truthy object — explicitly check the status
-        // so we don't silently treat "Hedge unavailable" / etc. as success.
-        // The rollback path below cancels any earlier-submitted legs.
-        if (order.status === 'rejected') {
-          const reason = order.rejection_reason || order.last_error || 'unknown';
-          failureReason = `${leg.symbol} rejected: ${reason}`;
-          break;
-        }
-        submittedOrders.push(order);
-      } catch (e: any) {
-        failureReason = e.message || 'Unknown error';
-        break;
+        },
+      };
+    });
+
+    for (const { leg, payload } of legPayloads) {
+      if ((request.orderType === 'limit' || request.orderType === 'stop_limit') && !(payload.limit_price != null)) {
+        const msg = `Missing limit price for ${leg.symbol} leg.`;
+        setOrderNotice(msg);
+        toast.error(msg);
+        return;
       }
     }
 
-    // If any leg failed in a multi-leg strategy, cancel the ones that went through.
-    // Note: cancelOrder is a no-op on FILLED orders — count only legs whose final
-    // status is actually "cancelled" so the message doesn't lie about rollback.
-    if (failureReason && submittedOrders.length > 0) {
-      const cancelResults = await Promise.allSettled(
-        submittedOrders.map(o => cancelOrder(o.id)),
-      );
-      const cancelledCount = cancelResults.filter(r =>
-        r.status === 'fulfilled' && r.value != null && r.value.status === 'cancelled',
-      ).length;
-      const orphanCount = submittedOrders.length - cancelledCount;
-      const orphanWarning = orphanCount > 0
-        ? ` ${orphanCount} leg${orphanCount === 1 ? '' : 's'} already filled — close manually if unwanted.`
-        : '';
-      const msg =
-        `Leg failed: ${failureReason} ` +
-        `Rolled back ${cancelledCount}/${submittedOrders.length} submitted order${submittedOrders.length === 1 ? '' : 's'}.` +
-        orphanWarning;
-      setOrderNotice(msg);
-      toast.error(msg);
-    } else if (failureReason) {
-      const msg = `Order failed: ${failureReason}`;
+    let submittedOrders: OptionsOrder[] = [];
+    let failureReason: string | null = null;
+
+    if (isMultiLeg) {
+      // Atomic multi-leg submit. Server holds a per-user lock across
+      // precheck + every leg's settlement, and rolls back any filled
+      // legs at market if a later one fails. No orphan positions can
+      // reach the frontend.
+      try {
+        const result = await submitStrategy({
+          user: wsUser,
+          legs: legPayloads.map(p => p.payload),
+        });
+        submittedOrders = result?.orders ?? [];
+      } catch (e: any) {
+        failureReason = e.message || 'Unknown error';
+      }
+    } else {
+      // Single-leg: existing path. No atomicity concerns (one leg = no
+      // orphan), and submit_order's per-leg gates re-check everything.
+      try {
+        const order = await submitOrder({ user: wsUser, ...legPayloads[0].payload });
+        if (!order) {
+          failureReason = `Order for ${legPayloads[0].leg.symbol} returned empty response.`;
+        } else if (order.status === 'rejected') {
+          const reason = order.rejection_reason || order.last_error || 'unknown';
+          failureReason = `${legPayloads[0].leg.symbol} rejected: ${reason}`;
+        } else {
+          submittedOrders = [order];
+        }
+      } catch (e: any) {
+        failureReason = e.message || 'Unknown error';
+      }
+    }
+
+    if (failureReason) {
+      const prefix = isMultiLeg ? 'Strategy failed' : 'Order failed';
+      const msg = `${prefix}: ${failureReason}`;
       setOrderNotice(msg);
       toast.error(msg);
     } else {
@@ -870,13 +891,12 @@ export default function App() {
     agentWallet,
     asset,
     authenticated,
-    cancelOrder,
     getOrders,
     historyOrderStatusFilter,
-    precheckBatch,
     refreshChain,
     refreshPositions,
     submitOrder,
+    submitStrategy,
     wsUser,
   ]);
 
@@ -898,6 +918,35 @@ export default function App() {
     if (latestOpenOrders) setOrders(latestOpenOrders.orders);
     if (latestHistoryOrders) setOrderHistory(latestHistoryOrders.orders);
   }, [activeOrderStatusFilter, closePosition, getOrders, historyOrderStatusFilter, refreshChain, refreshPositions, refreshTradeHistory, wsUser]);
+
+  const handleCloseAll = useCallback(async () => {
+    if (!wsUser) return;
+    let result;
+    try {
+      result = await closeAllPositions({ user: wsUser });
+    } catch (e: any) {
+      toast.error(`Close-all failed: ${e.message || 'Unknown error'}`);
+      return;
+    }
+    if (!result) return;
+    if (result.failed_count === 0) {
+      toast.success(`Closed ${result.closed_count} position${result.closed_count === 1 ? '' : 's'}.`);
+    } else if (result.closed_count === 0) {
+      const firstReason = result.results.find(r => r.status === 'failed')?.reason ?? 'unknown error';
+      toast.error(`No positions closed — ${firstReason}`);
+    } else {
+      toast.warning(`Closed ${result.closed_count}, ${result.failed_count} failed — check positions table.`);
+    }
+    const [latestOpenOrders, latestHistoryOrders] = await Promise.all([
+      getOrders(wsUser, activeOrderStatusFilter),
+      getOrders(wsUser, historyOrderStatusFilter),
+      refreshPositions(),
+      refreshChain(),
+      refreshTradeHistory(),
+    ]);
+    if (latestOpenOrders) setOrders(latestOpenOrders.orders);
+    if (latestHistoryOrders) setOrderHistory(latestHistoryOrders.orders);
+  }, [activeOrderStatusFilter, closeAllPositions, getOrders, historyOrderStatusFilter, refreshChain, refreshPositions, refreshTradeHistory, wsUser]);
 
   const handleCancelOrder = useCallback(async (id: string) => {
     const result = await cancelOrder(id);
@@ -1146,6 +1195,7 @@ export default function App() {
                 greeks={greeks}
                 orders={orders}
                 onClose={handleClose}
+                onCloseAll={handleCloseAll}
                 onCancelOrder={handleCancelOrder}
                 asset={asset}
               />
@@ -1165,13 +1215,14 @@ export default function App() {
                 legs={orderLegs} onRemoveLeg={handleRemoveLeg} onSubmit={handleSubmitOrder}
                 orders={orders} onCancelOrder={handleCancelOrder} orderNotice={orderNotice}
                 spot={spot} greeks={greeks} hedge={hedge} positions={positions}
-                fundingCountdown={countdown} user={wsUser}
+                fundingCountdown={countdown} user={wsUser} asset={asset}
                 balance={accountBalance?.cashBalance ?? null}
                 walletConnected={walletConnected}
                 agentWalletAddress={agentWallet}
                 agentSolBalance={agentSolBalance}
                 strategyAnalysis={executedStrategyAnalysis}
                 strategyBaseSize={executedStrategyBaseSize}
+                onPrecheck={precheckBatch}
                 onDeposit={() => setDepositOpen(true)}
                 onWithdraw={() => setWithdrawOpen(true)}
               />
@@ -1201,13 +1252,14 @@ export default function App() {
               legs={orderLegs} onRemoveLeg={handleRemoveLeg} onSubmit={handleSubmitOrder}
               orders={orders} onCancelOrder={handleCancelOrder} orderNotice={orderNotice}
               spot={spot} greeks={greeks} hedge={hedge} positions={positions}
-              fundingCountdown={countdown} user={wsUser}
+              fundingCountdown={countdown} user={wsUser} asset={asset}
               balance={accountBalance?.cashBalance ?? null}
               walletConnected={walletConnected}
               agentWalletAddress={agentWallet}
               agentSolBalance={agentSolBalance}
               strategyAnalysis={executedStrategyAnalysis}
               strategyBaseSize={executedStrategyBaseSize}
+              onPrecheck={precheckBatch}
               onDeposit={() => setDepositOpen(true)}
               onWithdraw={() => setWithdrawOpen(true)}
             />
@@ -1220,6 +1272,7 @@ export default function App() {
               greeks={greeks}
               orders={orders}
               onClose={handleClose}
+              onCloseAll={handleCloseAll}
               onCancelOrder={handleCancelOrder}
               asset={asset}
             />

@@ -13,6 +13,7 @@ from typing import Any
 
 from sqlalchemy import func, select, update
 
+from db.events import publish_user_change
 from db.models import OptionsOrder, OrderFill
 
 from ._enums import OptionsOrderStatus
@@ -28,6 +29,7 @@ __all__ = [
     "record_fill_and_update_order_atomic",
     "get_expired_orders",
     "total_order_margin_reserved",
+    "total_order_margin_reserved_by_users",
 ]
 
 
@@ -44,7 +46,13 @@ async def create_order(data: dict[str, Any]) -> OptionsOrder:
         session.add(order)
         await session.commit()
         await session.refresh(order)
-        return order
+    await publish_user_change(
+        order.user, "order_created",
+        {"order_id": order.id, "asset": order.asset,
+         "order_type": order.order_type, "is_long": order.is_long,
+         "status": order.status},
+    )
+    return order
 
 
 async def get_order(id: str) -> OptionsOrder | None:
@@ -93,10 +101,19 @@ async def update_order(id: str, data: dict[str, Any]) -> OptionsOrder:
             setattr(order, key, value)
         await session.commit()
         await session.refresh(order)
-        return order
+    # Status changes are interesting; pure book-keeping fields aren't.
+    # The 1s snapshot covers non-status updates so we don't spam Pub/Sub.
+    if "status" in data:
+        await publish_user_change(
+            order.user, "order_status_changed",
+            {"order_id": order.id, "status": order.status,
+             "filled_size": order.filled_size},
+        )
+    return order
 
 
 async def cancel_order(id: str, reason: str | None = None) -> OptionsOrder:
+    # update_order already publishes on status change, so no extra publish here.
     return await update_order(id, {
         "status": OptionsOrderStatus.CANCELLED,
         "margin_reserved": 0,
@@ -140,7 +157,26 @@ async def record_fill_and_update_order_atomic(
                 select(OptionsOrder).where(OptionsOrder.id == order_id)
             )
         ).scalar_one()
-        return order_row
+    await publish_user_change(
+        order_row.user, "order_filled",
+        {"order_id": order_row.id, "status": order_row.status,
+         "filled_size": order_row.filled_size,
+         "fill_size": fill_data.get("size"),
+         "fill_price": fill_data.get("price")},
+    )
+    return order_row
+
+
+async def get_order_fills(order_id: str) -> list[OrderFill]:
+    """All OrderFill rows for an order, oldest first. Used by the strategy
+    rollback path to find which positions a leg actually opened."""
+    async with await _get_session() as session:
+        result = await session.execute(
+            select(OrderFill)
+            .where(OrderFill.order_id == order_id)
+            .order_by(OrderFill.created_at.asc())
+        )
+        return list(result.scalars().all())
 
 
 async def get_expired_orders(now: datetime | None = None) -> list[OptionsOrder]:
@@ -175,3 +211,30 @@ async def total_order_margin_reserved(user: str | None = None) -> float:
             stmt = stmt.where(OptionsOrder.user == user)
         result = await session.execute(stmt)
         return float(result.scalar() or 0)
+
+
+async def total_order_margin_reserved_by_users(users: list[str]) -> dict[str, float]:
+    """Bulk variant of total_order_margin_reserved — one GROUP BY query
+    instead of N round trips. Users with no active orders are returned
+    with value 0.0 so callers can use plain dict lookups."""
+    if not users:
+        return {}
+    async with await _get_session() as session:
+        stmt = (
+            select(
+                OptionsOrder.user,
+                func.coalesce(func.sum(OptionsOrder.margin_reserved), 0),
+            )
+            .where(
+                OptionsOrder.status.in_([
+                    OptionsOrderStatus.CREATED,
+                    OptionsOrderStatus.OPEN,
+                    OptionsOrderStatus.PARTIALLY_FILLED,
+                ]),
+                OptionsOrder.user.in_(users),
+            )
+            .group_by(OptionsOrder.user)
+        )
+        result = await session.execute(stmt)
+        totals = {u: float(v) for u, v in result.all()}
+    return {u: totals.get(u, 0.0) for u in users}

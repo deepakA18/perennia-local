@@ -140,7 +140,10 @@ class TestRiskEngineUsesVersionedPositionWrite:
     via source + a behavior test with mocked state."""
 
     def test_refresh_account_state_calls_versioned_position_update(self):
-        src = inspect.getsource(RiskEngine.refresh_account_state)
+        # Body was extracted into _apply_account_state when the bulk
+        # refresh_all_account_states path was added. The invariant is
+        # the same — versioned writes on the margin_locked path.
+        src = inspect.getsource(RiskEngine._apply_account_state)
         assert "update_position_with_version" in src, (
             "risk loop must use versioned position update for "
             "margin_locked writes (M1) — bare update_position can clobber "
@@ -157,7 +160,8 @@ class TestRiskEngineUsesVersionedPositionWrite:
         ), "Bare update_position call must not exist on the margin_locked path"
 
     def test_refresh_account_state_catches_stale_state_error(self):
-        src = inspect.getsource(RiskEngine.refresh_account_state)
+        # See note above: catch lives in the extracted _apply_account_state.
+        src = inspect.getsource(RiskEngine._apply_account_state)
         assert "StaleStateError" in src, (
             "risk loop must catch StaleStateError from versioned write "
             "(M1) — a stale write means the position changed concurrently; "
@@ -180,6 +184,10 @@ class TestRiskEngineSkipsStalePositionWriteBehavior:
         stub_account.version = 1
         stub_account.margin_state = state.AccountMarginState.NORMAL
         stub_account.margin_call_at = None
+        # Equity is now computed inline from cash_balance + positions
+        # (account_equity removed from the hot path). Set a real number
+        # high enough to keep margin_state NORMAL.
+        stub_account.cash_balance = 10_000.0
 
         # Single open position whose versioned write will be stale.
         stub_pos = MagicMock()
@@ -193,6 +201,11 @@ class TestRiskEngineSkipsStalePositionWriteBehavior:
         stub_pos.entry_mark = 1000.0
         stub_pos.entry_iv = 0.6
         stub_pos.version = 5
+        # Fields used by _equity_components — must be real numbers since
+        # equity is now computed inline against the loaded positions.
+        stub_pos.current_mark = 1000.0
+        stub_pos.accumulated_funding = 0.0
+        stub_pos.margin_locked = 0.0
 
         monkeypatch.setattr(state, "get_account", AsyncMock(return_value=stub_account))
         monkeypatch.setattr(

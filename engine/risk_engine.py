@@ -313,17 +313,45 @@ class RiskEngine:
         user: str,
         spot_prices: dict[str, float],
     ) -> list[RiskEvent]:
+        """Single-user entry point. For loop callers, prefer
+        `refresh_all_account_states` which bulk-loads in three queries
+        instead of four-per-user."""
         account = await state.get_account(user)
         if not account:
             return []
-
         positions = await state.get_open_positions(user=user)
+        order_margin_reserved = await state.total_order_margin_reserved(user)
+        return await self._apply_account_state(
+            user=user,
+            account=account,
+            positions=positions,
+            order_margin_reserved=order_margin_reserved,
+            spot_prices=spot_prices,
+        )
+
+    async def _apply_account_state(
+        self,
+        *,
+        user: str,
+        account: Any,
+        positions: list[Any],
+        order_margin_reserved: float,
+        spot_prices: dict[str, float],
+    ) -> list[RiskEvent]:
+        """Pure compute + per-user writes given preloaded inputs.
+
+        Extracted from refresh_account_state so the bulk path can call this
+        with already-batched data. All DB reads that depended only on
+        `user` have been hoisted up; the only reads that remain are the
+        ones that need the latest committed state (equity recompute)."""
         previous_state = account.margin_state
         events: list[RiskEvent] = []
-        order_margin_reserved = await state.total_order_margin_reserved(user)
 
         if not positions:
-            equity = await state.account_equity(user)
+            # Inline equity = cash + Σ(signed mark · size) − Σ funding.
+            # With no open positions the position term is 0, so equity is
+            # exactly cash_balance.
+            equity = float(account.cash_balance)
             maintenance_required = order_margin_reserved * self.config.maintenance_margin_ratio
             liquidation_required = order_margin_reserved * self.config.liquidation_margin_ratio
             deficit = max(0.0, order_margin_reserved - equity)
@@ -411,7 +439,13 @@ class RiskEngine:
         maintenance_required += order_margin_reserved * self.config.maintenance_margin_ratio
         liquidation_required += order_margin_reserved * self.config.liquidation_margin_ratio
 
-        equity = await state.account_equity(user)
+        # Inline equity using the same formula as state.account_equity but
+        # against the positions we already have in memory — saves two DB
+        # hits per user per risk-loop tick.
+        equity, _ = state._equity_components(
+            cash_balance=float(account.cash_balance),
+            positions=positions,
+        )
         deficit = max(0.0, initial_required - equity)
 
         new_state = AccountMarginState.NORMAL
@@ -525,13 +559,58 @@ class RiskEngine:
 
         return events
 
+    async def refresh_all_account_states(
+        self,
+        spot_prices: dict[str, float],
+    ) -> list[RiskEvent]:
+        """Bulk variant of `refresh_account_state` covering every user with
+        an open position. Three reads total — open positions, accounts,
+        order-margin sums — instead of four reads per user. Writes still go
+        per-user/per-position because they need optimistic-concurrency
+        version checks; reads were the hot path.
+        """
+        events: list[RiskEvent] = []
+
+        # 1. Bulk: every open position in one query.
+        all_positions = await state.get_open_positions()
+        if not all_positions:
+            return events
+
+        # 2. Group in Python — no I/O.
+        positions_by_user: dict[str, list[Any]] = {}
+        for p in all_positions:
+            positions_by_user.setdefault(p.user, []).append(p)
+
+        users = list(positions_by_user.keys())
+
+        # 3. Bulk: AccountState rows for these users.
+        accounts = await state.get_accounts_by_users(users)
+
+        # 4. Bulk: order-margin sums grouped by user.
+        order_margins = await state.total_order_margin_reserved_by_users(users)
+
+        # 5. Per-user compute + per-user writes (writes need version checks).
+        for user in users:
+            account = accounts.get(user)
+            if account is None:
+                # Account row missing — fall back to single-user path which
+                # calls ensure_account. Rare; only happens if a position
+                # exists without its parent account row (legacy data).
+                events.extend(await self.refresh_account_state(user, spot_prices))
+                continue
+            events.extend(await self._apply_account_state(
+                user=user,
+                account=account,
+                positions=positions_by_user[user],
+                order_margin_reserved=order_margins.get(user, 0.0),
+                spot_prices=spot_prices,
+            ))
+        return events
+
     async def check_all(self, spot_prices: dict[str, float]) -> list[RiskEvent]:
         """Run all account and portfolio-level risk checks."""
         events: list[RiskEvent] = []
-        users = await state.users_with_open_positions()
-
-        for user in users:
-            events.extend(await self.refresh_account_state(user, spot_prices))
+        events.extend(await self.refresh_all_account_states(spot_prices))
 
         for asset in spot_prices:
             nd = await state.net_delta(asset)

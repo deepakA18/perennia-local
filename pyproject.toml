@@ -35,6 +35,9 @@ dependencies = [
 
     # env
     "python-dotenv>=1.0.0",
+
+    # cache / cross-process state
+    "redis[hiredis]>=5.0.0",
 ]
 
 [project.optional-dependencies]

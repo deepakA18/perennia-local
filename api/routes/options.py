@@ -40,6 +40,11 @@ class ClosePositionBody(BaseModel):
     position_id: str
 
 
+class CloseAllPositionsBody(BaseModel):
+    user: str
+    position_ids: list[str] | None = None
+
+
 class SubmitOrderBody(BaseModel):
     user: str
     asset: str = "BTC"
@@ -66,6 +71,13 @@ class PrecheckLeg(BaseModel):
 
 
 class PrecheckBatchBody(BaseModel):
+    user: str
+    legs: list[PrecheckLeg] = Field(min_length=1, max_length=20)
+
+
+class SubmitStrategyBody(BaseModel):
+    """Atomic multi-leg submit. All legs accepted or none — no orphans."""
+
     user: str
     legs: list[PrecheckLeg] = Field(min_length=1, max_length=20)
 
@@ -364,6 +376,32 @@ async def close_position(request: Request, body: ClosePositionBody) -> Any:
         return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "message": exc.detail})
 
 
+@router.post("/option/positions/close-all")
+async def close_all_positions(request: Request, body: CloseAllPositionsBody) -> Any:
+    """Bulk close every open position (or a chosen subset) for one user.
+
+    Best-effort: returns per-position results so the UI can show partial
+    success. Acquires the per-user OrderEngine lock so a close-all can't
+    race a concurrent strategy submit from the same user.
+    """
+    comp = request.app.state.components
+
+    try:
+        user = (await require_authorized_user(request, body.user)) or body.user
+    except AuthError as e:
+        return JSONResponse(status_code=e.status_code, content={"code": e.code, "message": str(e)})
+
+    results = await comp.order_engine.close_all_positions(
+        user=user, position_ids=body.position_ids,
+    )
+    closed = sum(1 for r in results if r["status"] == "closed")
+    return {
+        "results": results,
+        "closed_count": closed,
+        "failed_count": len(results) - closed,
+    }
+
+
 @router.post("/option/order")
 async def submit_order(request: Request, body: SubmitOrderBody) -> Any:
     """Submit a new order (market, limit, stop, stop_limit)."""
@@ -447,6 +485,67 @@ async def precheck_orders(request: Request, body: PrecheckBatchBody) -> Any:
 
     try:
         return await comp.order_engine.precheck_batch(user, legs)
+    except TradeError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "message": exc.detail})
+
+
+@router.post("/option/strategy")
+async def submit_strategy(request: Request, body: SubmitStrategyBody) -> Any:
+    """Atomic multi-leg submit.
+
+    Holds a per-user lock across precheck + every leg's settlement so the
+    frontend doesn't need to sequence POSTs or implement rollback. If any
+    leg fails after the lock-held precheck (cross-user race on global OI
+    / hedge depth, transient market data refresh), already-filled legs are
+    closed at market and the request returns an error — never an orphan.
+    """
+    comp = request.app.state.components
+
+    try:
+        user = (await require_authorized_user(request, body.user)) or body.user
+    except AuthError as e:
+        return JSONResponse(status_code=e.status_code, content={"code": e.code, "message": str(e)})
+
+    for idx, leg in enumerate(body.legs):
+        if leg.order_type in ("limit", "stop_limit") and leg.limit_price is None:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "code": "invalid_request",
+                    "message": f"leg {idx}: limit_price is required for {leg.order_type} orders",
+                },
+            )
+        if leg.order_type in ("stop", "stop_limit") and leg.stop_price is None:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "code": "invalid_request",
+                    "message": f"leg {idx}: stop_price is required for {leg.order_type} orders",
+                },
+            )
+
+    from engine.order_engine import OrderInput
+    legs = [
+        OrderInput(
+            user=user,
+            asset=leg.asset,
+            strike=leg.strike,
+            option_type=leg.option_type,
+            is_long=leg.is_long,
+            size=leg.size,
+            order_type=leg.order_type,
+            duration=leg.duration,
+            limit_price=leg.limit_price,
+            stop_price=leg.stop_price,
+        )
+        for leg in body.legs
+    ]
+
+    try:
+        orders = await comp.order_engine.submit_strategy(user, legs)
+        return {"orders": [serialize_order(o) for o in orders]}
+    except AuthError as e:
+        return JSONResponse(status_code=e.status_code, content={"code": e.code, "message": str(e)})
     except TradeError as exc:
         return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "message": exc.detail})
 

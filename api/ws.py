@@ -18,24 +18,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
-import types
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
-import engine.state as state
 from api.auth import (
     authenticate_bearer_token,
     is_anonymous_user,
     is_auth_enabled,
     resolve_agent_wallet,
-)
-from api.lib.serializers import (
-    serialize_hedge_status,
-    serialize_order,
-    serialize_position,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,100 +129,25 @@ async def websocket_endpoint(ws: WebSocket, components: Any) -> None:
         logger.info("WS client disconnected. Total: %d", manager.size)
 
 
-async def _compute_live_balance(
-    user: str, raw_positions: list[Any], spot_prices: dict[str, float], options_book: Any,
-) -> dict[str, Any] | None:
-    """Cash / equity / margin / withdrawable computed against live marks.
-
-    Mirrors `state.account_equity` + `state.get_withdrawable`, but
-    overlays each position's mark with the live recompute so equity
-    ticks at WS broadcast cadence (1s) instead of the 5s mark-loop
-    persistence cadence. margin_locked still comes from the DB
-    (owned by RiskEngine.refresh_account_state, persisted every 5s) —
-    short-side margin is portfolio-spread-apportioned and not safely
-    recomputable here without rerunning the whole risk engine.
-    """
-    account = await state.get_account_if_exists(user)
-    if account is None:
-        return None
-    cash = account.cash_balance
-
-    live_equity = cash
-    for pos in raw_positions:
-        spot = spot_prices.get(pos.asset)
-        live = options_book.compute_live_mark_and_greeks(pos, spot)
-        mark = live[0] if live is not None else pos.current_mark
-        sign = 1.0 if pos.is_long else -1.0
-        live_equity += sign * mark * pos.size - pos.accumulated_funding
-
-    margin_locked = await state.total_margin_locked(user=user)
-    order_margin = await state.total_order_margin_reserved(user)
-    withdrawable = max(0.0, live_equity - margin_locked - order_margin)
-
-    return {
-        "cashBalance": round(cash, 6),
-        "equity": round(live_equity, 6),
-        "marginLocked": round(margin_locked, 6),
-        "withdrawable": round(withdrawable, 6),
-        "marginState": account.margin_state,
-    }
-
-
-def _serialize_position_live(pos: Any, spot: float | None, options_book: Any) -> dict[str, Any]:
-    """Serialize a position with mark + greeks recomputed at the live
-    spot. Falls back to the position's stored values if the live
-    compute fails (bad spot, vol-surface miss, etc.).
-    """
-    live = options_book.compute_live_mark_and_greeks(pos, spot)
-    if live is None:
-        return serialize_position(pos)
-    mark, greeks = live
-    shim = types.SimpleNamespace(
-        id=pos.id, user=pos.user, asset=pos.asset, strike=pos.strike,
-        option_type=pos.option_type, is_long=pos.is_long, size=pos.size,
-        entry_mark=pos.entry_mark, current_mark=mark, current_spot=spot,
-        margin_locked=pos.margin_locked, accumulated_funding=pos.accumulated_funding,
-        status=pos.status, delta=greeks.delta, gamma=greeks.gamma,
-        theta=greeks.theta, vega=greeks.vega, opened_at=pos.opened_at,
-    )
-    return serialize_position(shim)
-
-
-def _compute_portfolio_greeks_live(
-    positions: list[Any], spot_prices: dict[str, float], options_book: Any,
-) -> dict[str, Any]:
-    """Portfolio greeks at live spot. Mirrors options_book.get_portfolio_greeks
-    but uses freshly-computed greeks instead of pos.delta/gamma/theta/vega
-    which only persist on the 5s mark loop.
-    """
-    net_delta = 0.0
-    net_gamma = 0.0
-    net_theta = 0.0
-    net_vega = 0.0
-    for pos in positions:
-        sign = 1.0 if pos.is_long else -1.0
-        live = options_book.compute_live_mark_and_greeks(pos, spot_prices.get(pos.asset))
-        if live is None:
-            d, g, t, v = pos.delta, pos.gamma, pos.theta, pos.vega
-        else:
-            _mark, greeks = live
-            d, g, t, v = greeks.delta, greeks.gamma, greeks.theta, greeks.vega
-        net_delta += sign * d * pos.size
-        net_gamma += sign * g * pos.size
-        net_theta += sign * t * pos.size
-        net_vega += sign * v * pos.size
-    return {
-        "net_delta": round(net_delta, 6),
-        "net_gamma": round(net_gamma, 8),
-        "net_theta": round(net_theta, 4),
-        "net_vega": round(net_vega, 4),
-        "position_count": len(positions),
-    }
-
-
 async def start_broadcast_loop(components: Any) -> None:
-    """Background task — broadcasts market data to all connected clients every 5s."""
+    """Broadcast the latest canonical snapshot to every connected client.
+
+    Before: each tick issued ~5 DB queries per unique connected user
+    (positions, orders, account, margin_locked, order_margin). With N users
+    that was 5N round trips per second.
+
+    Now: a separate background task (`api.snapshot.start_snapshot_loop`)
+    rebuilds the snapshot every tick using four bulk queries total. This
+    loop just reads `current_snapshot()` and slices the per-user view.
+    Serialization is paid once per tick — not per client.
+    """
+    from api.snapshot import current_snapshot
+
     is_broadcasting = False
+    empty_greeks = {
+        "net_delta": 0, "net_gamma": 0, "net_theta": 0, "net_vega": 0,
+        "position_count": 0,
+    }
 
     while True:
         await asyncio.sleep(BROADCAST_INTERVAL_S)
@@ -240,35 +157,10 @@ async def start_broadcast_loop(components: Any) -> None:
 
         is_broadcasting = True
         try:
-            spot_prices = components.get_spot_prices()
-
-            # Halt state — pushed every tick so the UI can render a banner
-            # the moment the vol-circuit arms. Without this the user sees
-            # silent 503s from order submission instead of an explicit
-            # "Trading Halted" indicator.
-            risk_engine = components.risk_engine
-            is_halted = bool(getattr(risk_engine, "is_halted", False))
-            halt_reasons = [
-                r.value if hasattr(r, "value") else str(r)
-                for r in getattr(risk_engine, "halt_reasons", [])
-            ]
-
-            # Hedge status — iterate all assets with open positions
-            hedge: dict[str, Any] = {}
-            if components.hedge_engine:
-                try:
-                    hedge_assets = await state.get_open_position_assets()
-                    for asset in (hedge_assets or ["BTC"]):
-                        raw_hedge = await components.hedge_engine.get_hedge_status(asset)
-                        hedge[asset] = serialize_hedge_status(raw_hedge)
-                except Exception:
-                    pass
-
-            # Funding countdown
-            funding_countdown = round(components.funding_engine.seconds_until_next_settlement)
-
-            # Per-user data cache to avoid duplicate queries
-            scoped_cache: dict[str, dict[str, Any]] = {}
+            snap = current_snapshot()
+            if snap is None:
+                # Snapshot loop hasn't produced one yet — skip this tick.
+                continue
 
             for ws, conn_state in manager.entries():
                 if ws.client_state != WebSocketState.CONNECTED:
@@ -278,62 +170,31 @@ async def start_broadcast_loop(components: Any) -> None:
                         pass
                     continue
 
-                positions: list[dict[str, Any]] = []
-                orders: list[dict[str, Any]] = []
-                portfolio_greeks = {
-                    "net_delta": 0, "net_gamma": 0, "net_theta": 0, "net_vega": 0,
-                    "position_count": 0,
-                }
-                balance: dict[str, Any] | None = None
-
-                if conn_state.user:
-                    cached = scoped_cache.get(conn_state.user)
-                    if cached:
-                        positions = cached["positions"]
-                        orders = cached["orders"]
-                        portfolio_greeks = cached["portfolio_greeks"]
-                        balance = cached["balance"]
-                    else:
-                        try:
-                            raw_positions = await state.get_open_positions(user=conn_state.user)
-                            positions = [
-                                _serialize_position_live(p, spot_prices.get(p.asset), components.options_book)
-                                for p in raw_positions
-                            ]
-
-                            raw_orders = await state.get_open_orders(user=conn_state.user)
-                            orders = [serialize_order(o) for o in raw_orders]
-
-                            portfolio_greeks = _compute_portfolio_greeks_live(
-                                raw_positions, spot_prices, components.options_book,
-                            )
-
-                            balance = await _compute_live_balance(
-                                conn_state.user, raw_positions, spot_prices, components.options_book,
-                            )
-                        except Exception:
-                            pass
-
-                        scoped_cache[conn_state.user] = {
-                            "positions": positions,
-                            "orders": orders,
-                            "portfolio_greeks": portfolio_greeks,
-                            "balance": balance,
-                        }
+                if conn_state.user and conn_state.user in snap.users:
+                    view = snap.users[conn_state.user]
+                    positions = view.positions
+                    orders = view.orders
+                    portfolio_greeks = view.portfolio_greeks
+                    balance = view.balance
+                else:
+                    positions = []
+                    orders = []
+                    portfolio_greeks = empty_greeks
+                    balance = None
 
                 try:
                     await ws.send_json({
                         "type": "update",
-                        "timestamp": time.time(),
-                        "spot": spot_prices,
+                        "timestamp": snap.timestamp,
+                        "spot": snap.spot,
                         "portfolio_greeks": portfolio_greeks,
-                        "hedge": hedge,
-                        "funding_countdown": funding_countdown,
+                        "hedge": snap.hedge,
+                        "funding_countdown": snap.funding_countdown,
                         "positions": positions,
                         "orders": orders,
                         "balance": balance,
-                        "is_halted": is_halted,
-                        "halt_reasons": halt_reasons,
+                        "is_halted": snap.is_halted,
+                        "halt_reasons": snap.halt_reasons,
                     })
                 except Exception:
                     # One bad socket shouldn't kill broadcast for others

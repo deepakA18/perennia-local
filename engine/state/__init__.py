@@ -35,6 +35,7 @@ from engine.state.accounts import (  # noqa: F401
     get_account,
     get_account_events,
     get_account_if_exists,
+    get_accounts_by_users,
     get_insurance_fund_balance,
     get_withdrawable,
     handle_liquidation_deficit_atomic,
@@ -59,9 +60,12 @@ from engine.state.market_ops import (  # noqa: F401
 )
 from engine.state.memory_cache import (  # noqa: F401
     clear_mark_samples,
+    drop_position_samples,
     get_mark_samples,
     get_mark_twap,
     get_perp_position,
+    mark_sample_stats,
+    prune_all_mark_samples_before,
     record_mark_sample,
     update_perp_position,
 )
@@ -71,9 +75,11 @@ from engine.state.orders import (  # noqa: F401
     get_expired_orders,
     get_open_orders,
     get_order,
+    get_order_fills,
     get_orders,
     record_fill_and_update_order_atomic,
     total_order_margin_reserved,
+    total_order_margin_reserved_by_users,
     update_order,
 )
 from engine.state.positions import (  # noqa: F401

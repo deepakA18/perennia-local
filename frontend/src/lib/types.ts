@@ -272,3 +272,30 @@ export interface WSUpdate {
   is_halted: boolean;
   halt_reasons: string[];
 }
+
+/**
+ * Event-driven push delivered the moment the logged-in user's state changes
+ * (position opened/closed/filled, order created/filled/cancelled, cash mutated).
+ * Carries only the user-scoped slice; spot/hedge/funding/halt fields come from
+ * the most recent `WSUpdate` snapshot. Merge by overlaying these fields onto
+ * the latest snapshot.
+ */
+export interface WSRealtimeUpdate {
+  type: 'realtime_update';
+  event: string;
+  user: string;
+  timestamp: number;
+  positions: Position[];
+  orders: OptionsOrder[];
+  portfolio_greeks: PortfolioGreeks;
+  balance: WSBalance | null;
+  meta: Record<string, unknown>;
+}
+
+/** Reserved for future global events (halt, settlement). */
+export interface WSRealtimeGlobal {
+  type: 'realtime_global';
+  event: string;
+  timestamp: number;
+  data: Record<string, unknown>;
+}

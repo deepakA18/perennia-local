@@ -35,6 +35,28 @@ export interface OrderLeg {
   iv?: number;
 }
 
+export interface PrecheckBatchParams {
+  user: string;
+  legs: Array<{
+    asset: string;
+    strike: number;
+    option_type: string;
+    is_long: boolean;
+    size: number;
+    order_type: OrderType;
+    duration: OrderDuration;
+    limit_price?: number;
+    stop_price?: number;
+  }>;
+}
+
+export interface PrecheckBatchResult {
+  ok: boolean;
+  reason: string | null;
+  total_margin_required: number;
+  free_margin: number;
+}
+
 interface Props {
   legs: OrderLeg[];
   onRemoveLeg: (id: string) => void;
@@ -48,12 +70,14 @@ interface Props {
   positions: Position[];
   fundingCountdown: number;
   user?: string;
+  asset: string;
   balance?: number | null;
   walletConnected?: boolean;
   agentWalletAddress?: string | null;
   agentSolBalance?: number | null;
   strategyAnalysis?: StrategyAnalysis | null;
   strategyBaseSize?: number | null;
+  onPrecheck?: (params: PrecheckBatchParams) => Promise<PrecheckBatchResult>;
   onDeposit?: () => void;
   onWithdraw?: () => void;
 }
@@ -144,8 +168,8 @@ function AgentWalletLabel({ address, dim, gray, accent, mono }: {
 }
 
 const OrderPanel = React.memo(function OrderPanel({
-  legs, onRemoveLeg, onSubmit, orders, onCancelOrder, orderNotice, spot, greeks, hedge, positions, fundingCountdown, user,
-  balance, walletConnected, agentWalletAddress, agentSolBalance, strategyAnalysis, strategyBaseSize, onDeposit, onWithdraw,
+  legs, onRemoveLeg, onSubmit, orders, onCancelOrder, orderNotice, spot, greeks, hedge, positions, fundingCountdown, user, asset,
+  balance, walletConnected, agentWalletAddress, agentSolBalance, strategyAnalysis, strategyBaseSize, onPrecheck, onDeposit, onWithdraw,
 }: Props) {
   const { t: { BG, SURFACE, PANEL, BORDER, BORDER2, WHITE, GRAY, DIM, ACCENT, GREEN, GREEN_BG, GREEN_DIM, RED, RED_BG, HIGHLIGHT, CYAN, PURPLE, MONO }, mode } = useTheme();
   const LINE = mode === 'light' ? '#000' : '#fff';
@@ -223,7 +247,65 @@ const OrderPanel = React.memo(function OrderPanel({
     ? optionsConfig.max_size_per_position / maxLegMultiplier
     : null;
   const exceedsPositionLimit = maxQtyPerOrder != null && qty > maxQtyPerOrder;
-  const orderBlocked = noLegs || zeroSize || marginExceedsBalance || missingLimitPrice || missingStopPrice || noGas || exceedsPositionLimit;
+
+  /* ── Pre-trade precheck ──
+   * Mirrors the server's batch precheck (margin, OI, delta, hedge depth)
+   * reactively so the user sees gating failures *before* clicking. Two
+   * scenarios this prevents:
+   *   - Multi-leg: leg 1 fills, leg 2 rejected for margin → orphan position
+   *     the frontend rollback can't undo.
+   *   - Any order: hedge attempt fails 3× → 60s global halt blocks everyone.
+   *     Letting the user see "insufficient SOL perp liquidity" pre-trade
+   *     means they pick a different size/asset and the halt never arms.
+   */
+  const [precheck, setPrecheck] = useState<PrecheckBatchResult | null>(null);
+  const [precheckPending, setPrecheckPending] = useState(false);
+
+  const canPrecheck =
+    !!onPrecheck && !!user && legs.length >= 1 && qty > 0 &&
+    !missingLimitPrice && !missingStopPrice;
+
+  useEffect(() => {
+    if (!canPrecheck || !onPrecheck || !user) {
+      setPrecheck(null);
+      setPrecheckPending(false);
+      return;
+    }
+
+    let cancelled = false;
+    const stopPriceNum = stopPrice !== '' ? parseFloat(stopPrice) : undefined;
+    const timer = setTimeout(async () => {
+      setPrecheckPending(true);
+      try {
+        const result = await onPrecheck({
+          user,
+          legs: legs.map(leg => ({
+            asset,
+            strike: leg.strike,
+            option_type: leg.optionType,
+            is_long: leg.action.startsWith('Buy'),
+            size: qty * leg.qty,
+            order_type: orderType,
+            duration,
+            limit_price: orderType === 'market' ? undefined : leg.limitPrice,
+            stop_price: stopPriceNum,
+          })),
+        });
+        if (!cancelled) setPrecheck(result);
+      } catch {
+        // Network/auth error — fall back to letting submit-time precheck
+        // handle it rather than blocking the user on a transient failure.
+        if (!cancelled) setPrecheck(null);
+      } finally {
+        if (!cancelled) setPrecheckPending(false);
+      }
+    }, 400);
+
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [canPrecheck, onPrecheck, user, asset, legs, qty, orderType, duration, stopPrice]);
+
+  const precheckFailed = !!precheck && !precheck.ok;
+  const orderBlocked = noLegs || zeroSize || marginExceedsBalance || missingLimitPrice || missingStopPrice || noGas || exceedsPositionLimit || precheckFailed;
 
   /* ── Trade history fetch ── */
   const fetchTradesData = useCallback(() => {
@@ -627,6 +709,23 @@ const OrderPanel = React.memo(function OrderPanel({
               fontFamily: MONO, fontSize: 10, color: '#ff9800',
             }}>
               Stop price is required for {orderType} orders.
+            </div>
+          )}
+          {precheckFailed && precheck?.reason && (
+            <div style={{
+              padding: '5px 8px', marginBottom: 4, borderRadius: 3,
+              background: 'rgba(255,23,68,0.1)', border: `1px solid rgba(255,23,68,0.3)`,
+              fontFamily: MONO, fontSize: 10, color: RED,
+            }}>
+              {legs.length > 1 ? 'Cannot place strategy: ' : 'Cannot place order: '}{precheck.reason}
+            </div>
+          )}
+          {precheckPending && !precheckFailed && legs.length >= 1 && (
+            <div style={{
+              padding: '4px 8px', marginBottom: 4,
+              fontFamily: MONO, fontSize: 9, color: DIM, letterSpacing: '0.04em',
+            }}>
+              Checking margin &amp; hedge liquidity…
             </div>
           )}
 

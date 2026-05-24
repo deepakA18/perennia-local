@@ -45,10 +45,30 @@ class FakeQuoteEngine:
         return _Quote()
 
 
+class _FakeHedgeConfig:
+    max_order_size = 1.0
+
+
 class FakeHedgeEngineAvailable:
+    config = _FakeHedgeConfig()
+
     async def estimate_hedge_cost(self, asset, delta_amount):
         return {
             "available": True,
+            "total_cost": 0.0,
+            "slippage_cost": 0.0,
+            "fee_cost": 0.0,
+        }
+
+
+class FakeHedgeEngineUnavailable:
+    """Pacifica book is empty / no liquidity for the asset."""
+
+    config = _FakeHedgeConfig()
+
+    async def estimate_hedge_cost(self, asset, delta_amount):
+        return {
+            "available": False,
             "total_cost": 0.0,
             "slippage_cost": 0.0,
             "fee_cost": 0.0,
@@ -315,3 +335,44 @@ class TestLimitOrderUsesLimitPrice:
         assert result["ok"] is True
         # Long limit at 200: margin = max(50, 200) = 200.
         assert result["total_margin_required"] == pytest.approx(200.0)
+
+
+# ── Hedge-depth gate ──
+
+
+class TestHedgeDepthRejects:
+    """Pre-flight rejects orders whose hedge can't be absorbed by Pacifica.
+    Without this gate, the order_engine would submit, the hedge_engine would
+    fail to fill, three failures in a row would arm the 60s global halt —
+    a sticky failure mode for users despite individual orders being valid."""
+
+    @pytest.mark.asyncio
+    async def test_unavailable_hedge_rejects_with_actionable_reason(self, monkeypatch):
+        _patch_state(monkeypatch, equity=1_000_000.0)
+        engine = _make_engine()
+        engine.hedge_engine = FakeHedgeEngineUnavailable()
+
+        result = await engine.precheck_batch("alice", [_market_leg(size=1.0)])
+
+        assert result["ok"] is False
+        assert "liquidity" in result["reason"].lower()
+        assert "BTC" in result["reason"]
+
+    @pytest.mark.asyncio
+    async def test_delta_neutral_combo_skips_hedge_check(self, monkeypatch):
+        """A long+short pair with offsetting deltas adds no incremental hedge
+        work — the gate should not fire even on an empty Pacifica book."""
+        _patch_state(monkeypatch, equity=1_000_000.0)
+        engine = _make_engine()
+        engine.hedge_engine = FakeHedgeEngineUnavailable()
+
+        result = await engine.precheck_batch(
+            "alice",
+            [
+                _market_leg(is_long=True, size=1.0),
+                _market_leg(is_long=False, size=1.0),
+            ],
+        )
+
+        # Net delta_by_asset[BTC] == 0 → no estimate_hedge_cost call.
+        assert result["ok"] is True

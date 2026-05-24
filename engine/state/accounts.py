@@ -18,6 +18,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
+from db.events import publish_user_change
 from db.models import (
     AccountEvent,
     AccountState,
@@ -39,6 +40,7 @@ __all__ = [
     "ensure_account",
     "get_account",
     "get_account_if_exists",
+    "get_accounts_by_users",
     "update_account_state_with_version",
     "account_equity",
     "apply_realized_pnl",
@@ -86,6 +88,22 @@ async def get_account(user: str) -> AccountState | None:
     even though ensure_account now guarantees a row.
     """
     return await ensure_account(user)
+
+
+async def get_accounts_by_users(users: list[str]) -> dict[str, AccountState]:
+    """Bulk SELECT of AccountState rows for the given users.
+
+    One round trip instead of N. Missing users simply don't appear in the
+    result — callers that need ensure_account semantics should call
+    ensure_account first (or fall back per-user on a miss).
+    """
+    if not users:
+        return {}
+    async with await _get_session() as session:
+        result = await session.execute(
+            select(AccountState).where(AccountState.user.in_(users))
+        )
+        return {a.user: a for a in result.scalars().all()}
 
 
 async def get_account_if_exists(user: str) -> AccountState | None:
@@ -172,7 +190,12 @@ async def apply_realized_pnl(user: str, amount: float) -> float:
             .returning(AccountState.cash_balance)
         )
         await session.commit()
-        return float(result.scalar_one())
+        new_balance = float(result.scalar_one())
+    await publish_user_change(
+        user, "balance_changed",
+        {"delta": amount, "cash_balance": new_balance},
+    )
+    return new_balance
 
 
 async def deposit(user: str, amount: float) -> None:
@@ -213,6 +236,25 @@ async def credit_verified_deposit_atomic(
         raise ValueError("Deposit amount must be positive")
     await ensure_account(user)
 
+    # Positive-cache pre-check via Redis. Only entries we PROVED were
+    # processed (DB committed or DB raised IntegrityError) are cached, so
+    # a Redis hit is always authoritative. Cache misses fall through to
+    # the DB as before — a process crash between commit and cache set
+    # just means the next retry hits the DB and gets the IntegrityError
+    # path. Correctness is identical to the no-cache version; this saves
+    # one round-trip transaction on retried-already-credited deposits.
+    deposit_cache_key = f"perennia:deposit:tx:{tx_signature}"
+    _redis = _get_redis_or_none()
+    if _redis is not None:
+        try:
+            cached = await _redis.get(deposit_cache_key)
+            if cached:
+                return False
+        except Exception:
+            # Cache lookup failure → fall through to DB. Never block on
+            # Redis errors here — deposits are user-money-critical.
+            pass
+
     async with await _get_session() as session:
         try:
             async with session.begin():
@@ -244,12 +286,44 @@ async def credit_verified_deposit_atomic(
                         "sender": sender,
                     },
                 ))
+            await _cache_processed_deposit(deposit_cache_key)
+            await publish_user_change(
+                user, "deposit_credited",
+                {"amount": amount, "tx_signature": tx_signature, "mint": mint},
+            )
             return True
         except IntegrityError:
             # tx_signature already exists — caller is retrying a credited
             # deposit. The session.begin() block has rolled back; nothing
-            # was credited this call.
+            # was credited this call. Cache the result so the next retry
+            # short-circuits in Redis.
+            await _cache_processed_deposit(deposit_cache_key)
             return False
+
+
+# 7 days — long enough that even a slow on-chain watcher's retries stay
+# within the window, short enough that the cache doesn't grow unbounded.
+_DEPOSIT_CACHE_TTL_S = 7 * 86400
+
+
+def _get_redis_or_none():
+    """Late import so engine/state/ doesn't pull in api/ at module load."""
+    try:
+        from db.redis_client import get_redis
+        return get_redis()
+    except Exception:
+        return None
+
+
+async def _cache_processed_deposit(key: str) -> None:
+    r = _get_redis_or_none()
+    if r is None:
+        return
+    try:
+        await r.set(key, "1", ex=_DEPOSIT_CACHE_TTL_S)
+    except Exception:
+        # Cache write failure is non-fatal — DB is the source of truth.
+        pass
 
 
 async def withdraw(user: str, amount: float) -> None:
@@ -341,6 +415,7 @@ async def withdraw(user: str, amount: float) -> None:
             )
 
     await record_account_event(user, "withdrawal", f"Withdrew ${amount:.6f}", amount)
+    await publish_user_change(user, "withdrawal", {"amount": amount})
 
 
 async def get_withdrawable(user: str) -> float:

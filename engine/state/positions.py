@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import select, update
 
+from db.events import publish_user_change
 from db.models import AccountState, OptionPosition
 
 from ._enums import PositionStatus
@@ -74,6 +75,11 @@ async def create_position_atomic(
             pos = OptionPosition(**data)
             session.add(pos)
         await session.refresh(pos)
+        await publish_user_change(
+            pos.user, "position_opened",
+            {"position_id": pos.id, "asset": pos.asset, "strike": pos.strike,
+             "option_type": pos.option_type, "is_long": pos.is_long, "size": pos.size},
+        )
         return pos
 
 
@@ -149,6 +155,11 @@ async def close_position_atomic_full(
             )
             if acc_result.rowcount == 0:
                 raise StaleStateError("AccountState", user)
+    await publish_user_change(
+        user, "position_closed",
+        {"position_id": position_id, "liquidated": liquidated,
+         "realized_pnl": total_realized_pnl, "cash_delta": cash_delta},
+    )
 
 
 async def partial_close_position_atomic(
@@ -190,6 +201,10 @@ async def partial_close_position_atomic(
             )
             if acc_result.rowcount == 0:
                 raise StaleStateError("AccountState", user)
+    await publish_user_change(
+        user, "position_partial_close",
+        {"position_id": position_id, "cash_delta": cash_delta},
+    )
 
 
 async def get_closed_positions(

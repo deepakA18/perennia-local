@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useMountEffect } from './useMountEffect';
-import type { WSUpdate } from '../lib/types';
+import type { WSUpdate, WSRealtimeUpdate, WSRealtimeGlobal } from '../lib/types';
 import { getAuthToken } from '../lib/api';
 
 const WS_URL = (() => {
@@ -18,12 +18,16 @@ const WS_URL = (() => {
 
 export function useWebSocket(user?: string | null) {
   const [data, setData] = useState<WSUpdate | null>(null);
+  const [lastEvent, setLastEvent] = useState<WSRealtimeUpdate | WSRealtimeGlobal | null>(null);
   const [connected, setConnected] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectRef = useRef<number>(0);
   const userRef = useRef<string | null | undefined>(user);
   const reconnectTimerRef = useRef<number | null>(null);
   const shouldReconnectRef = useRef(true);
+  // Latest snapshot in a ref so the realtime merge can read it without
+  // re-binding ws.onmessage on every state change.
+  const dataRef = useRef<WSUpdate | null>(null);
 
   const sendSubscription = useCallback(async (ws: WebSocket, nextUser: string | null | undefined) => {
     if (ws.readyState !== WebSocket.OPEN) return;
@@ -46,7 +50,31 @@ export function useWebSocket(user?: string | null) {
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'update') {
-            setData(msg as WSUpdate);
+            const next = msg as WSUpdate;
+            dataRef.current = next;
+            setData(next);
+          } else if (msg.type === 'realtime_update') {
+            // Event-driven fast path. Overlay user-scoped fields onto the
+            // last snapshot; spot/hedge/funding/halt stay from the snapshot.
+            // Until the first snapshot arrives we drop these — the next 1s
+            // tick will deliver consistent state moments later.
+            const evt = msg as WSRealtimeUpdate;
+            const base = dataRef.current;
+            if (base && (!userRef.current || evt.user === userRef.current)) {
+              const merged: WSUpdate = {
+                ...base,
+                timestamp: evt.timestamp ?? base.timestamp,
+                positions: evt.positions,
+                orders: evt.orders,
+                portfolio_greeks: evt.portfolio_greeks,
+                balance: evt.balance,
+              };
+              dataRef.current = merged;
+              setData(merged);
+            }
+            setLastEvent(evt);
+          } else if (msg.type === 'realtime_global') {
+            setLastEvent(msg as WSRealtimeGlobal);
           }
         } catch {}
       };
@@ -87,5 +115,5 @@ export function useWebSocket(user?: string | null) {
     };
   });
 
-  return { data, connected };
+  return { data, connected, lastEvent };
 }
