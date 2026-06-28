@@ -78,23 +78,77 @@ def _decode_jwt(token: str) -> dict[str, Any]:
     }
 
 
-def _verify_jwt_with_pem(token: str) -> AuthIdentity:
-    """Verify ES256 JWT using the PRIVY_JWT_VERIFICATION_KEY PEM."""
+def _jwk_to_ec_public_key(jwk: dict[str, Any]) -> ec.EllipticCurvePublicKey:
+    """Build a P-256 EC public key from a JWK's x/y coordinates."""
+    x = int.from_bytes(_base64url_decode(jwk["x"]), "big")
+    y = int.from_bytes(_base64url_decode(jwk["y"]), "big")
+    return ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+
+
+_jwks_cache: dict[str, ec.EllipticCurvePublicKey] | None = None
+
+
+def _load_jwks_keys() -> dict[str, ec.EllipticCurvePublicKey]:
+    """Parse PRIVY_JWKS_B64 (base64 of a JWKS doc) into a {kid: EC key} map.
+
+    Cached after first parse. Returns {} when not configured so callers can
+    fall back to the single-PEM path.
+    """
+    global _jwks_cache
+    if _jwks_cache is not None:
+        return _jwks_cache
+    raw = os.environ.get("PRIVY_JWKS_B64", "").strip()
+    keys: dict[str, ec.EllipticCurvePublicKey] = {}
+    if raw:
+        try:
+            doc = json.loads(base64.b64decode(raw))
+            for jwk in doc.get("keys", []):
+                if jwk.get("kty") == "EC" and jwk.get("crv") == "P-256":
+                    keys[jwk.get("kid", "")] = _jwk_to_ec_public_key(jwk)
+        except Exception:  # noqa: BLE001 — bad JWKS shouldn't crash import; fall back to PEM
+            logger.exception("Failed to parse PRIVY_JWKS_B64; falling back to PEM")
+            keys = {}
+    _jwks_cache = keys
+    return keys
+
+
+def _candidate_keys(header: dict[str, Any]) -> list[ec.EllipticCurvePublicKey]:
+    """Verification keys to try, in order: JWKS-by-kid (then all JWKS keys), else PEM."""
+    jwks = _load_jwks_keys()
+    if jwks:
+        kid = header.get("kid")
+        if kid and kid in jwks:
+            return [jwks[kid]]
+        return list(jwks.values())  # kid missing/unknown — try every published key
+
     verification_key = os.environ.get("PRIVY_JWT_VERIFICATION_KEY", "").replace("\\n", "\n")
     if not verification_key:
         raise AuthError(
-            "Backend auth is enabled but PRIVY_JWT_VERIFICATION_KEY is missing",
+            "Backend auth is enabled but neither PRIVY_JWKS_B64 nor "
+            "PRIVY_JWT_VERIFICATION_KEY is configured",
             "auth_misconfigured", 500,
         )
-
-    decoded = _decode_jwt(token)
-    if decoded["header"].get("alg") != "ES256":
-        raise AuthError("Unsupported JWT algorithm", "invalid_token", 401)
-
-    # Load the EC public key
     public_key = serialization.load_pem_public_key(verification_key.encode())
     if not isinstance(public_key, ec.EllipticCurvePublicKey):
         raise AuthError("Verification key is not an EC key", "auth_misconfigured", 500)
+    return [public_key]
+
+
+def _try_verify(
+    key: ec.EllipticCurvePublicKey, der_sig: bytes, signing_input: bytes
+) -> bool:
+    try:
+        key.verify(der_sig, signing_input, ec.ECDSA(hashes.SHA256()))
+        return True
+    except InvalidSignature:
+        return False
+
+
+def _verify_jwt_with_pem(token: str) -> AuthIdentity:
+    """Verify an ES256 JWT against the Privy JWKS (by kid) or the static PEM."""
+    decoded = _decode_jwt(token)
+    if decoded["header"].get("alg") != "ES256":
+        raise AuthError("Unsupported JWT algorithm", "invalid_token", 401)
 
     # Convert JOSE signature (r||s raw 64 bytes) to DER for cryptography lib
     sig_bytes = decoded["signature"]
@@ -105,9 +159,10 @@ def _verify_jwt_with_pem(token: str) -> AuthIdentity:
     s = int.from_bytes(sig_bytes[32:], "big")
     der_sig = asym_utils.encode_dss_signature(r, s)
 
-    try:
-        public_key.verify(der_sig, decoded["signing_input"], ec.ECDSA(hashes.SHA256()))
-    except InvalidSignature:
+    if not any(
+        _try_verify(key, der_sig, decoded["signing_input"])
+        for key in _candidate_keys(decoded["header"])
+    ):
         raise AuthError("Invalid bearer token signature", "invalid_token", 401)
 
     claims = decoded["claims"]
